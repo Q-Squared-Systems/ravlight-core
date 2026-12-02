@@ -137,7 +137,12 @@
       <div class="net-row"><span class="net-key">Connection</span><span class="net-val" id="connMode">—</span></div>
       <div class="net-row"><span class="net-key">MAC</span><span class="net-val" id="macDisplay" style="font-variant-numeric:tabular-nums">—</span></div>
       <div class="div"></div>
-      <button type="button" class="act-btn" style="border-radius:var(--r);padding:9px;font-size:12px" onclick="scanWifi()">Scan WiFi networks</button>
+      <div class="tog-row" data-mod="ethernet">
+        <input type="checkbox" id="ethernetOnly" name="ethernetOnly" onchange="updateEthernetOnlyControls()">
+        <label class="tog-lbl" for="ethernetOnly">Ethernet only</label>
+      </div>
+      <p class="field-note" data-mod="ethernet">Keeps WiFi and ESP-NOW off after restart. A working Ethernet connection is required for remote access.</p>
+      <button type="button" id="scanWifiBtn" class="act-btn" style="border-radius:var(--r);padding:9px;font-size:12px" onclick="scanWifi()">Scan WiFi networks</button>
       <div class="field">
         <label class="lbl" for="ssid">WiFi SSID</label>
         <input type="text" id="ssid" name="ssid" list="wifi-networks">

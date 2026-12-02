@@ -201,7 +201,8 @@ void tickOled() {
 
     snprintf(l_id, sizeof(l_id), "%s %s", PROJECT_NAME, setConfig.ID_fixture.c_str());
 
-    const char* ip   = netConfig.currentip.length() ? netConfig.currentip.c_str() : "no link";
+    const String address = networkAddress();
+    const char* ip = address.length() ? address.c_str() : "no link";
     const char* mode = getConnectionMode();      // "ETH" / "WiFi" / "AP-WiFi" / "OFF"
     snprintf(l_ip, sizeof(l_ip), "%s %s", mode, ip);
 

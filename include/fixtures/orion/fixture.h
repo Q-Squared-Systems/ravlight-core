@@ -282,6 +282,9 @@ const char* orionGravityRecoveryStatus();
 const char* orionGravityRecoveryFailure();
 bool orionGravityReturnInProgress();
 void orionQueueWebPosition(int32_t position);
+bool orionRequestDriverRelease();
+bool orionRequestHoldAtHome();
+const char* orionDriverReleaseStatus();
 #endif
 #ifdef HW_MOTOR_PASSIVE_BRAKE_TEST
 bool orionStartPassiveBrakeTest();

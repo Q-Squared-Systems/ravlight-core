@@ -13,6 +13,9 @@ enum class Kind : uint8_t {
     THERMAL_WARNING,
     THERMAL_SHUTDOWN,
     THERMAL_CLEAR,
+    ETH_BOOT_TRACE,
+    ETH_MILESTONE,
+    ETH_RUNTIME_EDGES,
 };
 
 struct Event {

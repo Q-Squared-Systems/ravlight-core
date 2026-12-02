@@ -2,6 +2,8 @@
 // INADDR_NONE conflict: lwIP defines it as a macro, Arduino's IPAddress.h
 // declares it as an extern variable — if lwIP wins the race the declaration fails.
 #include "config.h"
+#include "network_manager.h"
+#include "core/ethernet_boot_trace.h"
 #include <dmx_manager.h>
 #include "esp_log.h"
 #include "esp_wifi.h"
@@ -16,8 +18,8 @@
 #include <lwip/sockets.h>
 #include <fcntl.h>
 #include <string.h>
-#ifdef RAVLIGHT_ORION_COMPACT_DMX_POOL
 #include <atomic>
+#ifdef RAVLIGHT_ORION_COMPACT_DMX_POOL
 #include <esp_heap_caps.h>
 #endif
 
@@ -262,8 +264,8 @@ uint16_t dmxUniverseAt(uint8_t idx)   { return (idx < dmxUniverseCount()) ? univ
 // polled and task-driven inputs can bail out early on a residual packet
 // after the input source has been switched. reinitDMXInput() flips these
 // low before tearing down and high after the new path is up.
-static volatile bool s_artnet_gate = false;
-static volatile bool s_sacn_gate   = false;
+static std::atomic<bool> s_artnet_gate{false};
+static std::atomic<bool> s_sacn_gate{false};
 
 // ── Source frame-rate estimator ───────────────────────────────────────────────
 // Cumulative-counter delta over a 250 ms sliding window, divided by the
@@ -347,6 +349,10 @@ void injectDmxUniverse(uint16_t universe, const uint8_t* src, uint16_t length) {
 
 #define ARTNET_PORT 6454
 static AsyncUDP artnetUdp;
+static std::atomic<bool> artnetBound{false};
+static uint32_t nextArtNetBindMs = 0;
+static std::atomic<bool> inputReinitRequested{false};
+static QueueHandle_t artPollQueue = nullptr;
 static volatile uint32_t s_artnetPackets = 0;  // received ArtDMX count (diagnostic)
 // readReplyMac fills the MAC to advertise, preferring the interface actually
 // carrying traffic.
@@ -376,6 +382,20 @@ static bool readReplyMac(uint8_t mac[6]) {
 
 static void sendArtPollReply(const IPAddress& requester);  // defined below
 
+static void queueArtPollReply(const IPAddress& requester) {
+    if (!artnetBound || !artPollQueue) return;
+    const uint32_t address = static_cast<uint32_t>(requester);
+    xQueueSend(artPollQueue, &address, 0);
+}
+
+static void artPollTask(void*) {
+    uint32_t address;
+    for (;;) {
+        if (xQueueReceive(artPollQueue, &address, portMAX_DELAY) == pdTRUE)
+            sendArtPollReply(IPAddress(address));
+    }
+}
+
 static void onArtnetPacket(AsyncUDPPacket& packet) {
     // Runtime gate: drop the packet immediately when the current input
     // source isn't ArtNet. ArtPoll replies stay on (opcode 0x2000 below)
@@ -387,7 +407,7 @@ static void onArtnetPacket(AsyncUDPPacket& packet) {
         if (packet.length() >= 10 &&
             memcmp(packet.data(), "Art-Net\0", 8) == 0 &&
             (packet.data()[8] | ((uint16_t)packet.data()[9] << 8)) == 0x2000) {
-            sendArtPollReply(packet.remoteIP());
+            queueArtPollReply(packet.remoteIP());
         }
         return;
     }
@@ -400,12 +420,12 @@ static void onArtnetPacket(AsyncUDPPacket& packet) {
         uint16_t universe = buf[14] | ((uint16_t)(buf[15] & 0x7F) << 8);
         uint16_t length   = ((uint16_t)buf[16] << 8) | buf[17];   // BE
         if (length > 512 || n < 18 + (int)length) return;
+        if (!dmxBufferMutex || xSemaphoreTake(dmxBufferMutex, 1) != pdTRUE) return;
+        const bool accepting = s_artnet_gate;
+        if (accepting) writeToPool(universe, buf + 18, length);
+        xSemaphoreGive(dmxBufferMutex);
+        if (!accepting) return;
         s_artnetPackets++;
-        if (dmxBufferMutex) {
-            xSemaphoreTake(dmxBufferMutex, portMAX_DELAY);
-            writeToPool(universe, buf + 18, length);
-            xSemaphoreGive(dmxBufferMutex);
-        }
         DMXLedRun();
     } else if (opcode == 0x5200) {  // ArtSync (Art-Net 4)
         // Mark every dirty universe ready for the next render frame. We defer
@@ -422,7 +442,7 @@ static void onArtnetPacket(AsyncUDPPacket& packet) {
         // would make dmxIsActive()/the UI dot stay green with no real
         // traffic. Only ArtDMX (the 0x5000 branch above) counts.
     } else if (opcode == 0x2000) {   // ArtPoll
-        sendArtPollReply(packet.remoteIP());
+        queueArtPollReply(packet.remoteIP());
 #ifdef RAVLIGHT_MODULE_ARTRDM
     } else if (opcode == 0x8000 || opcode == 0x8200 || opcode == 0x8300) {
         // ArtTodRequest / ArtTodControl / ArtRdm — deferred to the Art-RDM task
@@ -440,17 +460,35 @@ void artnetSendReply(const uint8_t* data, size_t len, const IPAddress& ip) {
 }
 #endif
 
-void initArtnet() {
-    artnetUdp.close();
+static bool initArtnet() {
+    if (artnetBound) return true;
+    const uint32_t now = millis();
+    if (nextArtNetBindMs && static_cast<int32_t>(now - nextArtNetBindMs) < 0) return false;
+    nextArtNetBindMs = now + 5000;
+    static const bool handlerInstalled = [] {
+        artPollQueue = xQueueCreate(8, sizeof(uint32_t));
+        if (artPollQueue && xTaskCreatePinnedToCore(artPollTask, "artpoll", 4096, nullptr,
+                                                   2, nullptr, 0) != pdPASS) {
+            vQueueDelete(artPollQueue);
+            artPollQueue = nullptr;
+        }
+        if (!artPollQueue) ESP_LOGE(TAG, "ArtPoll queue unavailable");
+        artnetUdp.onPacket(onArtnetPacket);
+        return true;
+    }();
+    (void)handlerInstalled;
     if (!artnetUdp.listen(ARTNET_PORT)) {
+        TRACE_ETH_MILESTONE(ARTNET_BIND_FAILED);
         ESP_LOGE(TAG, "ArtNet listen(%d) failed", ARTNET_PORT);
-        return;
+        return false;
     }
-    artnetUdp.onPacket(onArtnetPacket);
+    artnetBound = true;
+    TRACE_ETH_MILESTONE(ARTNET_BOUND);
     ESP_LOGI(TAG, "ArtNet UDP ready (port %d, %d universes)", ARTNET_PORT, dmxUniverseCount());
 #ifdef RAVLIGHT_MODULE_ARTRDM
     artRdmInit();
 #endif
+    return true;
 }
 
 uint32_t artnetPacketCount(void) { return s_artnetPackets; }
@@ -469,12 +507,13 @@ static void parseFwVersion(uint8_t& major, uint8_t& minor) {
 }
 
 static void sendArtPollReply(const IPAddress& requester) {
+    const auto config = configAnnouncement();
     uint8_t reply[239] = {};
     memcpy(reply, "Art-Net\0", 8);
     reply[8] = 0x00; reply[9] = 0x21;   // OpPollReply = 0x2100 (LE)
 
     struct in_addr localIp = {};
-    inet_aton(netConfig.currentip.c_str(), &localIp);
+    localIp.s_addr = networkIPv4();
     memcpy(reply + 10, &localIp.s_addr, 4);    // IP (network order)
     reply[14] = 0x36; reply[15] = 0x19;         // port 6454 (LE)
 
@@ -490,8 +529,8 @@ static void sendArtPollReply(const IPAddress& requester) {
     // NetSwitch (18) + SubSwitch (19) — top nibbles of the 15-bit
     // universe number, so external controllers can filter to only the
     // net/subnet we're on.
-    reply[18] = (uint8_t)((dmxConfig.startUniverse >> 8) & 0x7F);
-    reply[19] = (uint8_t)((dmxConfig.startUniverse >> 4) & 0x0F);
+    reply[18] = (uint8_t)((config.universe >> 8) & 0x7F);
+    reply[19] = (uint8_t)((config.universe >> 4) & 0x0F);
 
     // OEM (20-21, big-endian) — Art-Net OEM code. Ravision doesn't hold
     // a registered OEM ID yet; leaving the "Unknown/custom" 0xFFFF is
@@ -521,7 +560,7 @@ static void sendArtPollReply(const IPAddress& requester) {
 
     // ShortName (26-43, 18 bytes) — the device ID/serial, useful for
     // operators to spot fixtures in a controller's device list.
-    strncpy((char*)reply + 26, setConfig.ID_fixture.c_str(), 17);
+    strncpy((char*)reply + 26, config.id.c_str(), 17);
     // LongName (44-107, 64 bytes) — human name. "RavLight <fixture>"
     // gives the operator both the platform and the fixture flavour in
     // one line, without repeating the version (that's what VersInfo
@@ -533,7 +572,7 @@ static void sendArtPollReply(const IPAddress& requester) {
     reply[172] = 0x00; reply[173] = 0x01;   // NumPorts = 1 (BE)
     reply[174] = 0x80;                       // PortTypes[0]: DMX output
     reply[182] = 0x80;                       // GoodOutput[0]
-    reply[190] = (uint8_t)(dmxConfig.startUniverse & 0x0F);   // SwOut[0] — universe LSB
+    reply[190] = (uint8_t)(config.universe & 0x0F);   // SwOut[0] — universe LSB
 
     // The MAC a controller will match against its own ARP table, which on an
     // Ethernet board is the Ethernet MAC and not the WiFi one.
@@ -546,9 +585,7 @@ static void sendArtPollReply(const IPAddress& requester) {
     // which is close to the worst failure available here, because it looks like
     // discovery working right up until there are two fixtures.
     uint8_t mac[6] = {};
-    if (!readReplyMac(mac)) {
-        ESP_LOGW(TAG, "ArtPollReply: no MAC available for this interface");
-    }
+    if (!localIp.s_addr || !readReplyMac(mac)) return;
     memcpy(reply + 201, mac, 6);
     memcpy(reply + 207, &localIp.s_addr, 4);   // BindIp
     reply[211] = 1;                             // BindIndex
@@ -561,7 +598,7 @@ static void sendArtPollReply(const IPAddress& requester) {
     // thing that comment claimed to fix — Onyx reporting "DHCP Capable: No" —
     // was never actually fixed: 0x04 was never set.
     reply[212] = 0x0D;                          // web config + DHCP capable + 15-bit
-    if (netConfig.dhcp) {
+    if (config.dhcp) {
         reply[212] |= 0x02;                     // DHCP currently in use
     }
     reply[212] |= 0x10;                         // can switch between Art-Net and sACN
@@ -578,6 +615,9 @@ static void sendArtPollReply(const IPAddress& requester) {
 
 static int          sacnSock       = -1;
 static TaskHandle_t sacnTaskHandle = NULL;
+static SemaphoreHandle_t sacnStopped = nullptr;
+static std::atomic<bool> sacnStopRequested{false};
+static std::atomic<bool> sacnRefreshRequested{false};
 
 static const uint8_t E131_MAGIC[12] = {'A','S','C','-','E','1','.','1','7',0,0,0};
 
@@ -586,7 +626,7 @@ static const uint8_t E131_MAGIC[12] = {'A','S','C','-','E','1','.','1','7',0,0,0
 static void sacnJoinUniverse(uint16_t universe) {
     struct ip_mreq mreq = {};
     mreq.imr_multiaddr.s_addr = htonl(0xEFFF0000 | universe);
-    mreq.imr_interface.s_addr = inet_addr(netConfig.currentip.c_str());
+    mreq.imr_interface.s_addr = networkIPv4();
     if (setsockopt(sacnSock, IPPROTO_IP, IP_ADD_MEMBERSHIP, &mreq, sizeof(mreq)) < 0)
         ESP_LOGW(TAG, "sACN join u%d failed: %d", universe, errno);
 }
@@ -602,7 +642,7 @@ static void sacnTaskFn(void* pvParams) {
     // E1.31 framing-layer Vectors for EXTENDED:
     //   0x00000001 = VECTOR_E131_EXTENDED_SYNCHRONIZATION
     //   0x00000002 = VECTOR_E131_EXTENDED_DISCOVERY (ignored here)
-    while (true) {
+    while (!sacnStopRequested.load()) {
         int n = recv(sacnSock, buf, sizeof(buf), 0);
         if (n < 22) {
             vTaskDelay(1);  // timeout / socket closed / short packet — yield, retry
@@ -646,12 +686,26 @@ static void sacnTaskFn(void* pvParams) {
         }
         DMXLedRun();
     }
+    xSemaphoreGive(sacnStopped);
+    vTaskDelete(nullptr);
+}
+
+static bool stopSacn() {
+    if (sacnTaskHandle) {
+        sacnStopRequested.store(true);
+        if (xSemaphoreTake(sacnStopped, 0) != pdTRUE) return false;
+        sacnTaskHandle = nullptr;
+    }
+    if (sacnSock >= 0) {
+        close(sacnSock);
+        sacnSock = -1;
+    }
+    return true;
 }
 
 void initE131() {
-    // Kill previous task and socket if reinitializing
-    if (sacnTaskHandle) { vTaskDelete(sacnTaskHandle); sacnTaskHandle = NULL; }
-    if (sacnSock >= 0)  { close(sacnSock); sacnSock = -1; }
+    if (!sacnStopped) sacnStopped = xSemaphoreCreateBinary();
+    if (!sacnStopped) { ESP_LOGE(TAG, "sACN stop semaphore allocation failed"); return; }
 
     sacnSock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
     if (sacnSock < 0) { ESP_LOGE(TAG, "sACN socket() failed"); return; }
@@ -677,8 +731,13 @@ void initE131() {
     for (int i = 0; i < dmxUniverseCount(); i++)
         sacnJoinUniverse((uint16_t)(universeSlot(i).id + 1));  // pool is 0-indexed, E1.31 is 1-indexed
 
-    xTaskCreatePinnedToCore(sacnTaskFn, "sacn_rx", 4096, NULL, 5,
-                            &sacnTaskHandle, 0);  // Core 0: network / lwIP side
+    sacnStopRequested.store(false);
+    if (xTaskCreatePinnedToCore(sacnTaskFn, "sacn_rx", 4096, NULL, 5,
+                               &sacnTaskHandle, 0) != pdPASS) {
+        ESP_LOGE(TAG, "sACN receive task allocation failed");
+        stopSacn();
+        return;
+    }
 
     ESP_LOGI(TAG, "sACN UDP ready (port %d, %d universes)", SACN_PORT, dmxUniverseCount());
 }
@@ -790,15 +849,14 @@ void initDmxInputs() {
 #endif
             break;
         case ARTNET:
-            initArtnet();
-            s_artnet_gate = true;                // accept incoming packets
+            s_artnet_gate = initArtnet();
 #ifdef RAVLIGHT_MODULE_DMX_PHYSICAL
             if (dmxConfig.dmxOutputEnabled) initWiredDmx();
 #endif
             break;
         case SACN:
             initE131();
-            s_sacn_gate = true;                  // accept incoming packets
+            s_sacn_gate = sacnSock >= 0;
 #ifdef RAVLIGHT_MODULE_DMX_PHYSICAL
             if (dmxConfig.dmxOutputEnabled) initWiredDmx();
 #endif
@@ -1046,7 +1104,7 @@ void sendDmxData() {
 // the new input is DMX_PHYSICAL we force dmxOutputEnabled off (a slave
 // must never transmit on the bus it's listening to). Otherwise the
 // output is left as the user configured.
-void reinitDMXInput() {
+static void applyDmxInputChange() {
     if (!dmxBufferMutex) return;   // called before initDmxInputs() — skip
 
     // ── Tear down EVERYTHING first ────────────────────────────────────
@@ -1063,8 +1121,10 @@ void reinitDMXInput() {
     // the gate low BEFORE close() eliminates the residual write path.
     s_artnet_gate = false;
     s_sacn_gate   = false;
-    artnetUdp.close();
-    if (sacnTaskHandle) { vTaskDelete(sacnTaskHandle); sacnTaskHandle = NULL; }
+    if (!stopSacn()) {
+        inputReinitRequested.store(true);
+        return;
+    }
     // Zero every universe's active buffer + the legacy dmxBuffer while
     // the old source is torn down and before the new one has produced
     // its first frame. Otherwise renderers keep painting whatever the
@@ -1080,7 +1140,6 @@ void reinitDMXInput() {
         memset(dmxBuffer, 0, DMX_BUFFER_SIZE);
         xSemaphoreGive(dmxBufferMutex);
     }
-    if (sacnSock >= 0)  { close(sacnSock); sacnSock = -1; }
 #ifdef RAVLIGHT_MODULE_RECORDER
     stopAutoScene();
 #endif
@@ -1101,15 +1160,14 @@ void reinitDMXInput() {
 #endif
             break;
         case ARTNET:
-            initArtnet();
-            s_artnet_gate = true;                // accept incoming packets
+            s_artnet_gate = initArtnet();
 #ifdef RAVLIGHT_MODULE_DMX_PHYSICAL
             if (dmxConfig.dmxOutputEnabled) initWiredDmx();
 #endif
             break;
         case SACN:
             initE131();
-            s_sacn_gate = true;                  // accept incoming packets
+            s_sacn_gate = sacnSock >= 0;
 #ifdef RAVLIGHT_MODULE_DMX_PHYSICAL
             if (dmxConfig.dmxOutputEnabled) initWiredDmx();
 #endif
@@ -1130,26 +1188,39 @@ void reinitDMXInput() {
     ESP_LOGI(TAG, "Input reinitialized: mode %d", dmxConfig.dmxInput);
 }
 
+void reinitDMXInput() {
+    inputReinitRequested.store(true);
+}
+
+void serviceDmxTransport(bool interfaceChanged) {
+    if (interfaceChanged && dmxConfig.dmxInput == SACN) sacnRefreshRequested.store(true);
+    if (inputReinitRequested.exchange(false)) {
+        sacnRefreshRequested.exchange(false);
+        applyDmxInputChange();
+    } else if (dmxConfig.dmxInput == ARTNET && !artnetBound) {
+        s_artnet_gate = initArtnet();
+    } else if (dmxConfig.dmxInput == SACN && sacnRefreshRequested.exchange(false)) {
+        s_sacn_gate = false;
+        if (stopSacn()) {
+            initE131();
+            s_sacn_gate = sacnSock >= 0;
+        } else {
+            sacnRefreshRequested.store(true);
+        }
+    }
+}
+
 void reinitUniverse(uint16_t universe) {
     if (!registerDmxUniverse(universe)) return;
     // For sACN, just join the new multicast group if socket is already open.
     // For ArtNet, INADDR_ANY receives all universes — no extra action needed.
-    if (dmxConfig.dmxInput == SACN) {
-        if (sacnSock >= 0)
-            sacnJoinUniverse((uint16_t)(universe + 1));  // pool is 0-indexed, E1.31 is 1-indexed
-        else
-            initE131();
-    }
+    if (dmxConfig.dmxInput == SACN) sacnRefreshRequested.store(true);
     ESP_LOGI(TAG, "Universe reinitialized: %d", universe);
 }
 
 #ifdef RAVLIGHT_ORION_COMPACT_DMX_POOL
 void joinNewDmxUniverses(uint8_t first) {
-    if (dmxConfig.dmxInput != SACN || sacnSock < 0) return;
-    const uint8_t count = dmxUniverseCount();
-    for (uint8_t i = first; i < count; ++i) {
-        sacnJoinUniverse(static_cast<uint16_t>(universeSlot(i).id + 1));
-    }
+    if (dmxConfig.dmxInput == SACN && first < dmxUniverseCount()) sacnRefreshRequested.store(true);
 }
 #endif
 

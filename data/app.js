@@ -167,6 +167,8 @@ function applyConfig(c) {
     setVal('subnet',   net.subnet);
     setVal('gateway',  net.gateway);
     setChk('espnowEnable', net.espnow);
+    setChk('ethernetOnly', net.ethernetOnly);
+    updateEthernetOnlyControls();
 
     const dmx = c.dmx || {};
     setVal('dmxInput',     dmx.input);
@@ -388,6 +390,14 @@ function showTab(name) {
 
 // ── Save ─────────────────────────────────────────────────────────────────────
 
+function updateEthernetOnlyControls() {
+    const disabled = !!F.ethernet && getChk('ethernetOnly');
+    for (const id of ['scanWifiBtn', 'espnowEnable']) {
+        const control = $(id);
+        if (control) control.disabled = disabled;
+    }
+}
+
 function buildPayload() {
     const payload = {
         ID_fixture: getVal('ID_fixture'),
@@ -405,6 +415,7 @@ function buildPayload() {
             universe: parseInt(getVal('dmxUniverse')) || 0,
         },
     };
+    if (F.ethernet) payload.network.ethernetOnly = getChk('ethernetOnly');
     if (F.dmxPhysical) payload.dmx.output = getChk('dmxOutput');
     // DMX OUT channel offset — rendered by the Axon fixture today, but
     // generic to any fixture that bridges to RS-485, so the payload
@@ -687,7 +698,7 @@ async function scanDevices() {
     // toggle in the Network section. If it's on (and the device has since
     // restarted with it active), every scan quietly includes ESP-NOW; no
     // separate per-scan checkbox to keep in sync with it.
-    const espnow = !!(CFG.network && CFG.network.espnow);
+    const espnow = !!(CFG.network && CFG.network.espnow && !CFG.network.ethernetOnly);
     if (btn) btn.disabled = true;
     if (status) status.textContent = espnow ? 'ESP-NOW scan…' : 'Scanning…';
     if (tbody) tbody.innerHTML = '<tr><td colspan="4" style="color:var(--txt4);text-align:center;padding:12px">Waiting for responses…</td></tr>';
@@ -789,8 +800,17 @@ async function confirmReset() {
 function openDmxMonitor() { window.open('/dmxmonitor', '_blank'); }
 
 async function scanWifi() {
+    try {
+        const response = await fetch('/scanWiFi');
+        if (!response.ok) {
+            showToast(await response.text());
+            return;
+        }
+    } catch {
+        showToast('WiFi scan failed');
+        return;
+    }
     showToast('Scanning…');
-    try { await fetch('/scanWiFi'); } catch (e) {}
     let tries = 0;
     const poll = setInterval(async () => {
         tries++;

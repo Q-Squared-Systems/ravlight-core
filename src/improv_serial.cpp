@@ -103,6 +103,7 @@ static void handleReqState() {
 }
 
 static void handleReqScan() {
+    if (!wifiRadioAllowed()) { sendRpcResult(CMD_REQ_SCAN, nullptr, 0); return; }
     int n = WiFi.scanNetworks();
     for (int i = 0; i < n && i < 30; i++) {
         String net[3] = {
@@ -117,6 +118,7 @@ static void handleReqScan() {
 }
 
 static void handleSendWifi(const uint8_t* d, uint8_t dlen) {
+    if (!wifiRadioAllowed()) { sendError(ERR_UNABLE_CONNECT); return; }
     if (dlen < 2) { sendError(ERR_INVALID_RPC); return; }
     uint8_t ssidLen = d[0];
     if (1 + ssidLen + 1 > dlen) { sendError(ERR_INVALID_RPC); return; }
@@ -140,7 +142,7 @@ static void handleSendWifi(const uint8_t* d, uint8_t dlen) {
         netConfig.wifiSSID     = ssid;
         netConfig.wifiPassword = pass;
         netConfig.dhcp         = true;
-        netConfig.currentip    = WiFi.localIP().toString();
+        publishNetworkAddress(WiFi.localIP());
         saveConfig();
         setMDNSHost(setConfig.ID_fixture);
         sendState(STATE_PROVISIONED);

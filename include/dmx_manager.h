@@ -60,7 +60,6 @@ uint16_t dmxUniverseAt(uint8_t idx);   // 0 if idx out of range
 
 // Core DMX functions (ArtNet + sACN input, dispatcher, status LED)
 void initDmxInputs();
-void initArtnet();
 uint32_t artnetPacketCount(void);  // cumulative received ArtDMX packets (diagnostic)
 uint32_t sacnPacketCount(void);    // cumulative received E1.31 data packets
 uint32_t wiredPacketCount(void);   // cumulative wired RS-485 DMX RX frames
@@ -126,6 +125,7 @@ void getWiredDMX2();
 
 // Live reinit helpers — apply config changes without MCU restart
 void reinitDMXInput();
+void serviceDmxTransport(bool interfaceChanged);
 void reinitUniverse(uint16_t universe);
 void reinitDMXOutput(bool enable);
 

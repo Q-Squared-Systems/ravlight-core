@@ -176,6 +176,9 @@ const char* eventName(Kind kind) {
         case Kind::THERMAL_WARNING: return "thermal_warning";
         case Kind::THERMAL_SHUTDOWN: return "thermal_shutdown";
         case Kind::THERMAL_CLEAR: return "thermal_clear";
+        case Kind::ETH_BOOT_TRACE: return "eth_boot_trace";
+        case Kind::ETH_MILESTONE: return "eth_milestone";
+        case Kind::ETH_RUNTIME_EDGES: return "eth_runtime_edges";
     }
     return "unknown";
 }

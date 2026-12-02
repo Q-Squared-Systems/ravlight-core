@@ -91,24 +91,27 @@
             const rel = $('oReleaseBtn');
             if (rel) {
                 const ov = !!s.override;
-                rel.disabled = !ov;
+                rel.disabled = !ov || (s.driverRelease && s.driverRelease !== 'normal');
                 rel.textContent = ov ? 'Release to DMX' : 'DMX Mode';
                 rel.classList.toggle('ov-active', ov);
             }
-            const brake = $('oPassiveBrakeTest');
-            if (brake) {
-                const status = s.passiveBrakeTest;
-                brake.hidden = !status;
-                const running = status === 'starting' || status === 'running';
-                brake.dataset.running = running ? '1' : '0';
-                brake.disabled = status === 'stopping' || status === 'restore_failed' ||
-                    (!running && (s.state !== 'idle' || s.busy || (s.dmxActive && s.dmxEnable !== 0)));
-                brake.textContent = status === 'stopping' ? 'Restoring hold…' :
-                    running ? 'Restore Hold Now' : 'Passive Brake Test';
-                setText('oPassiveBrakeStatus', status === 'restore_failed' ?
-                    'Holding current restore could not be verified.' :
-                    status === 'refused' ? 'Test refused. Check driver, hold current, and DMX Enable.' : '');
+            const release = $('oDriverReleaseBtn');
+            if (release && s.driverRelease) {
+                const state = s.driverRelease;
+                const canRelease = !s.busy && ['idle', 'fault'].includes(s.state) &&
+                    ['idle', 'waiting_for_dmx', 'failed_latched'].includes(s.gravityRecovery);
+                release.hidden = false;
+                release.dataset.state = state;
+                release.disabled = state !== 'released' && (state !== 'normal' || !canRelease);
+                release.textContent = {
+                    normal: 'Release Driver', releasing: 'Releasing…',
+                    released: 'Hold at Home', restoring: 'Restoring Hold…'
+                }[state];
+                setText('oDriverReleaseStatus', state === 'released' ?
+                    'Driver off. Confirm the bulb is at the bottom before restoring hold.' : '');
             }
+            setText('oPassiveBrakeStatus', s.passiveBrakeTest === 'restore_failed' ?
+                'Holding current restore could not be verified.' : '');
         }).catch(() => { /* transient */ });
     }
 
@@ -384,11 +387,12 @@
         // action buttons (inside the card)
         h += '  <div style="display:flex;gap:6px;margin-top:8px;flex-wrap:wrap">';
         h += '    <button type="button" id="oReleaseBtn" class="act-btn" style="border-radius:var(--r);padding:7px 6px;font-size:11px" onclick="orionPost(\'/release-dmx\')" disabled>Release to DMX</button>';
+        h += '    <button type="button" id="oDriverReleaseBtn" class="act-btn" style="border-radius:var(--r);padding:7px 6px;font-size:11px" onclick="orionDriverRelease()" hidden disabled>Release Driver</button>';
         h += '    <button type="button" class="act-btn" style="border-radius:var(--r);padding:7px 6px;font-size:11px" onclick="orionPost(\'/clearfault\')">Clear Fault</button>';
         h += '    <button type="button" class="act-btn" style="border-radius:var(--r);padding:7px 6px;font-size:11px;background:var(--red);color:#fff;border-color:var(--red);font-weight:700;letter-spacing:.05em" onclick="orionPost(\'/estop\')">E-STOP</button>';
         h += '    <button type="button" class="act-btn" style="border-radius:var(--r);padding:7px 6px;font-size:11px" onclick="orionPost(\'/highlight\')">Highlight</button>';
-        h += '    <button type="button" id="oPassiveBrakeTest" class="act-btn" onclick="orionPassiveBrake(this)" hidden>Passive Brake Test</button>';
         h += '    <span id="oPassiveBrakeStatus" role="status"></span>';
+        h += '    <span id="oDriverReleaseStatus" role="status"></span>';
         h += '  </div>';
         h += '  <div style="height:8px"></div>';
         h += '  <div class="ovhub">';
@@ -869,20 +873,19 @@
         }).catch(() => showToast(path + ' error'));
     };
 
-    window.orionPassiveBrake = async function (button) {
-        const stopping = button.dataset.running === '1';
-        if (!stopping && !window.confirm(
-            'This five-second test can lower the fixture. Use a supported test setup with travel limited. ' +
-            'Restore hold at any time with Restore Hold Now. Set home again before DMX motion.')) return;
+    window.orionDriverRelease = async function () {
+        const button = $('oDriverReleaseBtn');
+        if (!button || button.disabled) return;
+        const hold = button.dataset.state === 'released';
+        const prompt = hold ? 'Is the bulb fully down at its physical home position?' :
+            'Turn off the motor driver? The bulb may descend immediately.';
+        if (!window.confirm(prompt)) return;
         button.disabled = true;
         try {
-            const response = await fetch(stopping ? '/passive-brake-stop' : '/passive-brake-test', {
-                method: 'POST',
-                headers: {'X-Ravlight-Brake-Test': '1'}
-            });
+            const response = await fetch(hold ? '/hold-at-home' : '/release-driver', {method: 'POST'});
             if (!response.ok) showToast(await response.text());
         } catch {
-            showToast('Passive brake test request failed');
+            showToast('Could not reach the motor controller');
         } finally {
             pollStatus();
         }

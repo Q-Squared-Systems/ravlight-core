@@ -2,113 +2,130 @@
 #ifndef RAVLIGHT_MASTER
 #include "discovery_udp.h"
 #include "config.h"
+#include "core/ethernet_boot_trace.h"
 #include "network_manager.h"
 #include "runtime.h"
 #include "dmx_manager.h"
-#include <AsyncUDP.h>
 #include <ArduinoJson.h>
 #include <WiFi.h>
 #include <esp_timer.h>
+#include <lwip/sockets.h>
 
 #ifdef RAVLIGHT_MODULE_TEMP
 #include "temp_sensor.h"
 #endif
 
-AsyncUDP udp;
-AsyncUDP commandUDP;
+namespace {
+int openDiscoverySocket(uint16_t port) {
+  const int fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+  if (fd < 0) return -1;
+  sockaddr_in local{};
+  local.sin_family = AF_INET;
+  local.sin_port = htons(port);
+  local.sin_addr.s_addr = INADDR_ANY;
+  if (bind(fd, reinterpret_cast<sockaddr*>(&local), sizeof(local)) == 0) return fd;
+  close(fd);
+  return -1;
+}
+
+void replyToDiscovery(int fd, sockaddr_in peer) {
+  DynamicJsonDocument doc(DISC_UDP_JSON_DOC_SIZE);
+  const auto identity = configAnnouncement();
+  doc["id"] = identity.id;
+  doc["mode"] = getConnectionMode();
+  doc["ip"] = networkAddress();
+  doc["mac"] = getSerialNumber();
+  doc["mdns"] = "rav" + identity.id + ".local";
+  doc["fw"] = FW_VERSION;
+  doc["fw_base"] = RAVLIGHT_FW_BASE;
+  doc["cfg_rev"] = identity.revision;
+  doc["cfg_hash"] = identity.hash;
+  doc["fixture"] = PROJECT_NAME;
+#ifdef RAVLIGHT_MODULE_TEMP
+  doc["temp"] = readTemperature();
+#else
+  doc["temp"] = 0.0;
+#endif
+  doc["rssi"] = WiFi.status() == WL_CONNECTED ? WiFi.RSSI() : 0;
+  doc["fps"] = dmxSourceFps();
+  doc["uptime_sec"] = static_cast<uint32_t>(esp_timer_get_time() / 1000000ULL);
+  doc["total_hours"] = totalRuntime / 60;
+  doc["uptime"] = currentRuntime;
+  String response;
+  serializeJson(doc, response);
+  peer.sin_port = htons(DISC_UDP_RESPONSE_PORT);
+  sendto(fd, response.c_str(), response.length(), MSG_DONTWAIT,
+         reinterpret_cast<const sockaddr*>(&peer), sizeof(peer));
+}
+
+void applyUdpCommand(const char* data, size_t length) {
+  StaticJsonDocument<DISC_UDP_JSON_DOC_SIZE> doc;
+  if (deserializeJson(doc, data, length)) return;
+  const String cmd = doc["cmd"] | "";
+  if (!wifiRadioAllowed() && (cmd == "APMODE" || cmd == "CONNECT")) return;
+  if (cmd == "RESET") {
+    delay(200);
+    loadDefaultConfig();
+    TRACE_RESTART(UDP_RESET);
+    ESP.restart();
+  } else if (cmd == "APMODE") {
+    initWifiAP();
+  } else if (cmd == "CONNECT") {
+    const String ssid = doc["ssid"] | "";
+    if (!ssid.isEmpty()) {
+      netConfig.wifiSSID = ssid;
+      netConfig.wifiPassword = doc["pwd"] | "";
+      netConfig.dhcp = true;
+      saveConfig();
+      delay(300);
+      TRACE_RESTART(UDP_WIFI);
+      ESP.restart();
+    }
+  } else if (cmd == "HIGHLIGHT") {
+    fixtureHighlight();
+  }
+}
+
+void discoveryTask(void*) {
+  const int discover = openDiscoverySocket(DISC_UDP_DISCOVER_PORT);
+  const int command = openDiscoverySocket(DISC_UDP_COMMAND_PORT);
+  if (discover < 0) ESP_LOGW("UDP", "Discovery socket unavailable");
+  if (command < 0) ESP_LOGW("UDP", "Command socket unavailable");
+  if (discover >= 0 || command >= 0) {
+    const int maxFd = discover > command ? discover : command;
+    constexpr char probe[] = DISC_UDP_DISCOVER_MSG;
+    char buffer[DISC_UDP_JSON_DOC_SIZE + 1];
+    for (;;) {
+      fd_set readSet;
+      FD_ZERO(&readSet);
+      if (discover >= 0) FD_SET(discover, &readSet);
+      if (command >= 0) FD_SET(command, &readSet);
+      if (select(maxFd + 1, &readSet, nullptr, nullptr, nullptr) <= 0) {
+        vTaskDelay(pdMS_TO_TICKS(100));
+        continue;
+      }
+      if (discover >= 0 && FD_ISSET(discover, &readSet)) {
+        sockaddr_in peer{};
+        socklen_t peerSize = sizeof(peer);
+        const int length = recvfrom(discover, buffer, sizeof(buffer), MSG_DONTWAIT,
+                                    reinterpret_cast<sockaddr*>(&peer), &peerSize);
+        if (length == sizeof(probe) - 1 && memcmp(buffer, probe, length) == 0)
+          replyToDiscovery(discover, peer);
+      }
+      if (command >= 0 && FD_ISSET(command, &readSet)) {
+        const int length = recv(command, buffer, sizeof(buffer), MSG_DONTWAIT);
+        if (length > 0 && length <= DISC_UDP_JSON_DOC_SIZE) applyUdpCommand(buffer, length);
+      }
+    }
+  }
+  vTaskDelete(nullptr);
+}
+}
 
 void initUDP() {
-  setupDiscoveryUDP();
-  setupUDPCommandReceiver();
-}
-
-void setupDiscoveryUDP() {
-  if (udp.listen(DISC_UDP_DISCOVER_PORT)) {
-    udp.onPacket([](AsyncUDPPacket packet) {
-      String msg = String((char*)packet.data(), packet.length());
-      Serial.printf("[UDP] Received %d bytes from %s\n", (int)packet.length(), packet.remoteIP().toString().c_str());
-      if (msg == DISC_UDP_DISCOVER_MSG) {
-        Serial.printf("[UDP] R_DISCOVER → replying to %s:%d\n", packet.remoteIP().toString().c_str(), DISC_UDP_RESPONSE_PORT);
-        DynamicJsonDocument doc(DISC_UDP_JSON_DOC_SIZE);
-        doc["id"]     = setConfig.ID_fixture;
-        doc["mode"]   = getConnectionMode();
-        doc["ip"]     = netConfig.currentip;
-        doc["mac"]    = getSerialNumber();
-        doc["mdns"]   = "rav" + setConfig.ID_fixture + ".local";
-        doc["fw"]     = FW_VERSION;
-        doc["fw_base"] = RAVLIGHT_FW_BASE;   // OTA feed key — see version.h
-        // Carried in the UDP reply on purpose: this is what makes drift
-        // detection cost nothing. A manager already receives this every wave,
-        // so noticing that a device was reconfigured needs no HTTP at all.
-        doc["cfg_rev"]  = configRevision();
-        doc["cfg_hash"] = configHash();
-        doc["fixture"] = PROJECT_NAME;
-#ifdef RAVLIGHT_MODULE_TEMP
-        doc["temp"]   = readTemperature();
-#else
-        doc["temp"]   = 0.0;
-#endif
-        if (WiFi.status() == WL_CONNECTED) doc["rssi"] = (int)WiFi.RSSI();
-        else                               doc["rssi"] = 0;
-        doc["fps"]         = dmxSourceFps();
-        doc["uptime_sec"]  = (uint32_t)(esp_timer_get_time() / 1000000ULL);
-        doc["total_hours"] = totalRuntime / 60;
-        // Legacy field kept for older SPA — drop later.
-        doc["uptime"]      = currentRuntime;
-        String response;
-        serializeJson(doc, response);
-        udp.writeTo((const uint8_t*)response.c_str(), response.length(), packet.remoteIP(), DISC_UDP_RESPONSE_PORT);
-      }
-    });
-    Serial.printf("[UDP] Discovery listening on port %d\n", DISC_UDP_DISCOVER_PORT);
-  } else {
-    Serial.println("[UDP] Failed to start discovery UDP");
-  }
-}
-
-void setupUDPCommandReceiver() {
-  if (commandUDP.listen(DISC_UDP_COMMAND_PORT)) {
-    commandUDP.onPacket([](AsyncUDPPacket packet) {
-      String msg = String((char*)packet.data(), packet.length());
-      StaticJsonDocument<DISC_UDP_JSON_DOC_SIZE> doc;
-      DeserializationError error = deserializeJson(doc, msg);
-      if (error) {
-        Serial.println("[UDP] Command JSON parse error");
-        return;
-      }
-
-      String cmd = doc["cmd"] | "";
-      Serial.printf("[UDP] Command received: %s\n", cmd.c_str());
-
-      if (cmd == "RESET") {
-        Serial.println("[UDP] Executing RESET");
-        delay(200);
-        loadDefaultConfig();
-        ESP.restart();
-      } else if (cmd == "APMODE") {
-        Serial.println("[UDP] Starting AP mode");
-        initWifiAP();
-      } else if (cmd == "CONNECT") {
-        String ssid = doc["ssid"] | "";
-        String pwd  = doc["pwd"]  | "";
-        if (!ssid.isEmpty()) {
-          Serial.printf("[UDP] Connecting to SSID: %s\n", ssid.c_str());
-          netConfig.wifiSSID     = ssid;
-          netConfig.wifiPassword = pwd;
-          netConfig.dhcp = true;
-          saveConfig();
-          delay(300);
-          ESP.restart();
-        }
-      } else if (cmd == "HIGHLIGHT") {
-        Serial.println("[UDP] Highlight command received");
-        fixtureHighlight();
-      }
-    });
-    Serial.printf("[UDP] Command receiver listening on port %d\n", DISC_UDP_COMMAND_PORT);
-  } else {
-    Serial.println("[UDP] Failed to start command receiver");
-  }
+  // Socket receive buffers bound discovery traffic independently of AsyncUDP.
+  if (xTaskCreatePinnedToCore(discoveryTask, "fixture_udp", 5120, nullptr, 2, nullptr, 0) != pdPASS)
+    ESP_LOGE("UDP", "Discovery task allocation failed");
 }
 
 #endif // !RAVLIGHT_MASTER

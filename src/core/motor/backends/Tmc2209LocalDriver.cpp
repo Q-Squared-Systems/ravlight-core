@@ -521,6 +521,7 @@ void Tmc2209LocalDriver::driverOff() {
     // re-positioning). Motor is free to move under gravity or by hand.
     if (_en_pin == 0xFF) return;
     _setDriverEnabled(false);
+    _homed = false;
     _state = MotorState::DRIVER_OFF;
     ESP_LOGI(TAG, "driver disabled — shaft is free");
 }
@@ -876,10 +877,7 @@ bool Tmc2209LocalDriver::sgLogSnapshot(SgLogEntry* out, uint16_t capacity, uint6
 
 // Run the motor at homing speed with the stall fault suppressed, so the operator
 // can load the shaft and watch SG_RESULT (SGCAL log) without tripping a FAULT.
-// We switch to SpreadCycle (StallGuard2) only for the cal run: SG4 in StealthChop
-// can saturate near zero on motors already operating close to stall current,
-// giving a useless 2-point swing. SG2 in SpreadCycle has a 0-510 range with
-// 100-300 points of typical free/loaded difference. Restored in stopStallGuardCal.
+// Use the configured chopper mode so the samples match normal operation.
 void Tmc2209LocalDriver::startStallGuardCal(int8_t direction) {
     if (_state == MotorState::FAULT || _state == MotorState::DRIVER_OFF) {
         ESP_LOGW(TAG, "startStallGuardCal: driver not ready (state=%d)", (int)_state);
@@ -892,7 +890,7 @@ void Tmc2209LocalDriver::startStallGuardCal(int8_t direction) {
     if (direction >= 0) _stepper->runForward();
     else                _stepper->runBackward();
     _state = MotorState::JOGGING;
-    ESP_LOGI(TAG, "StallGuard calibration started (SpreadCycle, speed=%u dir=%d)",
+    ESP_LOGI(TAG, "StallGuard calibration started (speed=%u dir=%d)",
              _hcfg.speed, (int)direction);
 }
 

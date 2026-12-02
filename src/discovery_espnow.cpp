@@ -46,7 +46,7 @@ static void sendESPNowDiscoveryResponse(const uint8_t* replyTo) {
     DynamicJsonDocument doc(DISC_ESPNOW_JSON_DOC_SIZE);
     doc["id"]     = setConfig.ID_fixture;
     doc["mode"]   = getConnectionMode();
-    doc["ip"]     = netConfig.currentip;
+    doc["ip"]     = networkAddress();
     doc["mac"]    = getSerialNumber();
     doc["mdns"]   = "rav" + setConfig.ID_fixture + ".local";
     doc["fw"]     = FW_VERSION;
@@ -206,7 +206,7 @@ static void onESPNowRecv(const uint8_t *mac, const uint8_t *data, int len) {
 }
 
 void initESPNow() {
-    if (s_espnowReady) return;
+    if (!wifiRadioAllowed() || s_espnowReady) return;
 
     // ESP-NOW requires an active WiFi radio. On ETH-primary boards WiFi may
     // never have been started — put it in WIFI_STA (radio on, no AP association).
@@ -322,6 +322,7 @@ static void ensureEspNowChannel() {
 }
 
 void startESPNowDiscoveryAuto() {
+  if (!wifiRadioAllowed()) return;
   const char* mode = getConnectionMode();
   if (strcmp(mode, "WiFi") == 0) {
     Serial.println("[ESPNOW] WiFi STA active: temporary swap for discovery");
@@ -339,6 +340,7 @@ void startESPNowDiscoveryAuto() {
 }
 
 void initESPNow() {
+  if (!wifiRadioAllowed()) return;
   if (esp_now_init() != ESP_OK) {
     Serial.println("[ESPNOW] Init failed");
     return;
@@ -364,6 +366,7 @@ bool isESPNowReady() {
 }
 
 bool sendESPNowCommandAuto(const uint8_t* targetMac, const String& commandType, const String& ssid, const String& password) {
+  if (!wifiRadioAllowed()) return false;
   const char* mode = getConnectionMode();
 
   auto doSend = [&]() -> bool {

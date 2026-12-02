@@ -15,8 +15,6 @@
 // Slave discovery — available for all fixture environments (not Master)
 #ifndef RAVLIGHT_MASTER
 void initUDP();
-void setupDiscoveryUDP();
-void setupUDPCommandReceiver();
 #endif
 
 #if defined(RAVLIGHT_MASTER) || defined(RAVLIGHT_MODULE_DISCOVERY)

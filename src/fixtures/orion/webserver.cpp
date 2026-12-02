@@ -2,6 +2,7 @@
 #include "fixture_webserver.h"
 #include "fixtures/orion/fixture.h"
 #include "fixtures/orion/motor_event_log.h"
+#include "core/ethernet_boot_trace.h"
 #include <esp_timer.h>
 #include <errno.h>
 #include "core/motor/IMotorDriver.h"
@@ -330,6 +331,25 @@ void registerFixtureRoutes(AsyncWebServer& server) {
             item["bootId"] = event.bootId;
             item["uptimeMs"] = event.uptimeMs;
             item["type"] = eventName(event.kind);
+#ifdef RAVLIGHT_ORION_ETH_BOOT_TRACE
+            if (event.kind == Kind::ETH_BOOT_TRACE) {
+                item["rawCpu0Reset"] = event.detail >> 8;
+                item["rawCpu1Reset"] = event.detail & 0xFF;
+                item["lastInstrumentedStartup"] = ethernetStartupStageName(event.previous >> 4);
+                item["lastInstrumentedEthernetEvent"] = ethernetEventStageName(event.previous & 0xF);
+                continue;
+            }
+            if (event.kind == Kind::ETH_MILESTONE) {
+                item["milestone"] = ethernetMilestoneName(event.detail);
+                continue;
+            }
+            if (event.kind == Kind::ETH_RUNTIME_EDGES) {
+                JsonArray edges = item.createNestedArray("edges");
+                for (uint8_t bit = 0; bit <= static_cast<uint8_t>(EthernetEventStage::STOP); ++bit)
+                    if (event.detail & (1u << bit)) edges.add(ethernetEventStageName(bit));
+                continue;
+            }
+#endif
             item["detail"] = event.detail;
             if (event.kind >= Kind::MOTOR_FAULT) item["previous"] = event.previous;
         }
@@ -392,6 +412,7 @@ void registerFixtureRoutes(AsyncWebServer& server) {
 #endif
 #ifdef RAVLIGHT_ORION_GRAVITY_RECOVERY
             doc["gravityRecovery"] = orionGravityRecoveryStatus();
+            doc["driverRelease"] = orionDriverReleaseStatus();
             if (const char* failure = orionGravityRecoveryFailure())
                 doc["gravityRecoveryFailure"] = failure;
 #endif
@@ -786,6 +807,23 @@ void registerFixtureRoutes(AsyncWebServer& server) {
         drv->hardStop();
         req->send(200, "text/plain", "stopped");
     });
+
+#ifdef RAVLIGHT_ORION_GRAVITY_RECOVERY
+    server.on("/release-driver", HTTP_POST, [](AsyncWebServerRequest* req) {
+        if (!orionRequestDriverRelease()) {
+            req->send(409, "text/plain", "Driver release requires a stopped motor and no active homing or brake test");
+            return;
+        }
+        req->send(202, "text/plain", "Driver release requested");
+    });
+    server.on("/hold-at-home", HTTP_POST, [](AsyncWebServerRequest* req) {
+        if (!orionRequestHoldAtHome()) {
+            req->send(409, "text/plain", "Driver must be released before setting home");
+            return;
+        }
+        req->send(202, "text/plain", "Hold at home requested");
+    });
+#endif
 
     // POST /release-dmx — exit manual override; DMX position commands resume.
     server.on("/release-dmx", HTTP_POST, [](AsyncWebServerRequest* req) {
