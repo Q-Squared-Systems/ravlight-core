@@ -337,7 +337,7 @@ ConfigAnnouncement configAnnouncement() {
 }
 
 static void publishAnnouncement(JsonDocument& doc) {
-    ConfigAnnouncement next{doc["ID_fixture"].as<String>(),
+    ConfigAnnouncement next{doc["network"]["id"].as<String>(),
                             doc["dmx"]["universe"].as<uint16_t>(),
                             doc["network"]["dhcp"].as<bool>(), g_cfgRev, g_cfgHash};
     const std::lock_guard<std::mutex> lock(announcementMutex);
