@@ -2,7 +2,9 @@
 #include <ArduinoJson.h>
 #include <nvs.h>
 #include <nvs_flash.h>
+#include <mutex>
 #include <esp_log.h>
+#include <esp_mac.h>
 #include <esp_timer.h>
 #include <driver/gpio.h>
 #include "config.h"
@@ -44,6 +46,9 @@ static void applyDefaults() {
     netConfig.wifiSSID         = "";
     netConfig.wifiPassword     = "";
     netConfig.dhcp             = true;
+#ifdef RAVLIGHT_MODULE_ETHERNET
+    netConfig.ethernetOnly     = false;
+#endif
     netConfig.ip               = "192.168.1.100";
     netConfig.subnet           = "255.255.255.0";
     netConfig.gateway          = "192.168.1.1";
@@ -63,6 +68,9 @@ static void serializeNetwork(JsonObject& net) {
     net["ssid"]     = netConfig.wifiSSID;
     net["password"] = netConfig.wifiPassword;
     net["dhcp"]     = netConfig.dhcp;
+#ifdef RAVLIGHT_MODULE_ETHERNET
+    net["ethernetOnly"] = netConfig.ethernetOnly;
+#endif
     net["ip"]       = netConfig.ip;
     net["subnet"]   = netConfig.subnet;
     net["gateway"]  = netConfig.gateway;
@@ -105,6 +113,9 @@ static void deserializeNetwork(const JsonObject& net) {
     netConfig.wifiSSID     = net["ssid"]     | "";
     netConfig.wifiPassword = net["password"] | "";
     netConfig.dhcp         = net["dhcp"]     | true;
+#ifdef RAVLIGHT_MODULE_ETHERNET
+    netConfig.ethernetOnly = net["ethernetOnly"] | false;
+#endif
     netConfig.ip           = net["ip"]       | "192.168.1.100";
     netConfig.subnet       = net["subnet"]   | "255.255.255.0";
     netConfig.gateway      = net["gateway"]  | "192.168.1.1";
@@ -150,6 +161,9 @@ static void migrateV1(const DynamicJsonDocument& doc) {
     netConfig.wifiSSID      = doc["ssid"]          | "";
     netConfig.wifiPassword  = doc["password"]      | "";
     netConfig.dhcp          = doc["dhcp"]          | true;
+#ifdef RAVLIGHT_MODULE_ETHERNET
+    netConfig.ethernetOnly = false;
+#endif
     netConfig.ip            = doc["ip"]            | "192.168.1.100";
     netConfig.subnet        = doc["subnet"]        | "255.255.255.0";
     netConfig.gateway       = doc["gateway"]       | "192.168.1.1";
@@ -314,6 +328,21 @@ void loadConfig() {
 
 static uint32_t g_cfgRev  = 0;
 static uint32_t g_cfgHash = 0;
+static std::mutex announcementMutex;
+static ConfigAnnouncement announcement;
+
+ConfigAnnouncement configAnnouncement() {
+    const std::lock_guard<std::mutex> lock(announcementMutex);
+    return announcement;
+}
+
+static void publishAnnouncement(JsonDocument& doc) {
+    ConfigAnnouncement next{doc["network"]["id"].as<String>(),
+                            doc["dmx"]["universe"].as<uint16_t>(),
+                            doc["network"]["dhcp"].as<bool>(), g_cfgRev, g_cfgHash};
+    const std::lock_guard<std::mutex> lock(announcementMutex);
+    announcement = std::move(next);
+}
 
 uint32_t configRevision() { return g_cfgRev; }
 uint32_t configHash()     { return g_cfgHash; }
@@ -340,6 +369,7 @@ static void refreshCfgHash() {
     if (!buf) return;
     size_t len = serializeJson(doc, buf, NVS_BUF_SIZE);
     g_cfgHash = fnv1a(buf, len);
+    publishAnnouncement(doc);
     free(buf);
 }
 
@@ -374,6 +404,7 @@ void saveConfig() {
 
     g_cfgHash = fnv1a(buf, len);
     g_cfgRev++;
+    publishAnnouncement(doc);
     storeCfgRev();
 
     nvs_handle_t h;

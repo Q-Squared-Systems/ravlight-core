@@ -6,8 +6,13 @@
 #endif
 
 #include <WiFi.h>
+#include <esp_arduino_version.h>
+#if ESP_ARDUINO_VERSION_MAJOR >= 3
+#include <Network.h>
+#endif
 #include "webserver_manager.h"
 #include "network_manager.h"
+#include "core/ethernet_boot_trace.h"
 #include <config.h>
 #include <ESPmDNS.h>
 #include "runtime.h"
@@ -17,17 +22,47 @@
 #include <esp_wifi.h>
 #include <ESP32Ping.h>
 
-bool WifiAPMode = false;
+std::atomic<bool> WifiAPMode{false};
+static std::atomic<uint32_t> activeAddress{0};
+static std::atomic<bool> interfaceChanged{false};
+static std::atomic<bool> mdnsRefresh{false};
+static std::atomic<bool> wifiScanReconnect{false};
+static void refreshMDNSHost(const String& fixtureID);
+
+uint32_t networkIPv4() { return activeAddress.load(); }
+
+String networkAddress() {
+  const uint32_t address = networkIPv4();
+  return address ? IPAddress(address).toString() : String();
+}
+
+void publishNetworkAddress(IPAddress address) {
+  const auto value = static_cast<uint32_t>(address);
+  if (activeAddress.exchange(value) != value) {
+    interfaceChanged.store(true);
+    if (value) mdnsRefresh.store(true);
+  }
+}
 
 #ifdef RAVLIGHT_MODULE_ETHERNET
-bool ethConnected = false;
+std::atomic<bool> ethConnected{false};
+// Applied at boot alongside the other network settings.
+static bool s_ethernetOnly = false;
 // Deferred-reconnect state. ETH_DISCONNECTED fires from the WiFi/lwIP task
 // and we must not block it with initWiFi()'s 10-second connect loop. Set a
 // timestamp here and let checkNetwork() (main loop) start WiFi after the
 // debounce window — short cable wiggles never reach a reconnect attempt.
-static volatile uint32_t s_eth_lost_ms = 0;
+static std::atomic<uint32_t> s_eth_lost_ms{0};
 #define ETH_FALLBACK_DEBOUNCE_MS  1500
 #endif
+
+bool wifiRadioAllowed() {
+#ifdef RAVLIGHT_MODULE_ETHERNET
+  return !s_ethernetOnly;
+#else
+  return true;
+#endif
+}
 
 int16_t WiFiScanStatus = 0;
 String ScannedSSID;
@@ -36,38 +71,43 @@ String ScannedSSID;
 void WiFiEvent(WiFiEvent_t event) {
   switch (event) {
     case ARDUINO_EVENT_ETH_START:
-      Serial.println("Ethernet started");
+      TRACE_ETH_EVENT(START);
       break;
     case ARDUINO_EVENT_ETH_CONNECTED:
-      Serial.println("Ethernet connected");
+      TRACE_ETH_EVENT(LINK_UP);
+      TRACE_ETH_MILESTONE(LINK_UP);
       ethConnected = true;
       WifiAPMode = false;
       s_eth_lost_ms = 0;    // cancel any pending WiFi fallback — ETH is back
       break;
     case ARDUINO_EVENT_ETH_GOT_IP:
-      Serial.print("Ethernet IP: ");
-      netConfig.currentip = ETH.localIP().toString();
-      Serial.println(netConfig.currentip);
-      setMDNSHost(setConfig.ID_fixture);
-      reinitDMXInput();   // (re)start ArtNet/sACN now that ETH has an IP
-      fixtureSetNetStatus(NET_STATUS_CONNECTED);
+      TRACE_ETH_EVENT(GOT_IP);
+      TRACE_ETH_MILESTONE(GOT_IP);
+      publishNetworkAddress(ETH.localIP());
+      TRACE_ETH_EVENT(READY);
       break;
+#if ESP_ARDUINO_VERSION_MAJOR >= 3
+    case ARDUINO_EVENT_ETH_LOST_IP:
+      TRACE_ETH_EVENT(LOST_IP);
+      if (ethConnected) publishNetworkAddress(IPAddress());
+      break;
+#endif
     case ARDUINO_EVENT_ETH_DISCONNECTED:
-      Serial.println("Ethernet disconnected");
+      TRACE_ETH_EVENT(LINK_DOWN);
       ethConnected = false;
       // Drop the stale ETH-DHCP'd IP so the UI/OLED don't keep advertising
       // an address that's no longer routable. Reset to empty string —
       // getConnectionMode() and the OLED both treat that as "no link",
       // until WIFI_STA_GOT_IP repopulates it.
-      netConfig.currentip = "";
+      publishNetworkAddress(IPAddress());
       // Defer the WiFi fallback to checkNetwork() in the main loop —
       // initWiFi() blocks for ~10 s and must never run from a WiFi event.
       s_eth_lost_ms = millis();
-      fixtureSetNetStatus(NET_STATUS_CONNECTING);
       break;
     case ARDUINO_EVENT_ETH_STOP:
-      Serial.println("Ethernet stopped");
+      TRACE_ETH_EVENT(STOP);
       ethConnected = false;
+      publishNetworkAddress(IPAddress());
       break;
     case ARDUINO_EVENT_WIFI_STA_START:
       Serial.println("WiFi STA started");
@@ -77,24 +117,19 @@ void WiFiEvent(WiFiEvent_t event) {
       Serial.println("WiFi STA connected");
       break;
     case ARDUINO_EVENT_WIFI_STA_GOT_IP:
-      Serial.print("WiFi IP: ");
-      netConfig.currentip = WiFi.localIP().toString();
-      Serial.println(netConfig.currentip);
-      setMDNSHost(setConfig.ID_fixture);
       WifiAPMode = false;
-      reinitDMXInput();   // (re)start ArtNet/sACN now that WiFi STA has an IP
-      fixtureSetNetStatus(NET_STATUS_CONNECTED);
+      if (!ethConnected) publishNetworkAddress(WiFi.localIP());
       break;
     case ARDUINO_EVENT_WIFI_STA_DISCONNECTED:
       Serial.println("WiFi STA disconnected");
-      if (!WifiAPMode) fixtureSetNetStatus(NET_STATUS_CONNECTING);
+      if (!ethConnected && !WifiAPMode) publishNetworkAddress(IPAddress());
       break;
     case ARDUINO_EVENT_WIFI_STA_STOP:
       Serial.println("WiFi STA stopped");
       break;
     case ARDUINO_EVENT_WIFI_AP_START:
       Serial.println("WiFi AP started");
-      reinitDMXInput();   // (re)start ArtNet/sACN on AP interface; no-op if called before setup
+      if (!ethConnected && WifiAPMode) publishNetworkAddress(WiFi.softAPIP());
       break;
     case ARDUINO_EVENT_WIFI_AP_STACONNECTED:
       Serial.println("WiFi AP client connected");
@@ -106,9 +141,7 @@ void WiFiEvent(WiFiEvent_t event) {
       Serial.println("WiFi AP stopped");
       break;
     case ARDUINO_EVENT_SC_SCAN_DONE:
-      Serial.println("WiFi scan done");
-      if (!ethConnected && !WifiAPMode)
-        initWiFi(netConfig.wifiSSID.c_str(), netConfig.wifiPassword.c_str());
+      wifiScanReconnect.store(true);
       break;
     default:
       break;
@@ -116,10 +149,36 @@ void WiFiEvent(WiFiEvent_t event) {
 }
 #endif // RAVLIGHT_MODULE_ETHERNET
 
+#if defined(RAVLIGHT_MODULE_ETHERNET) && defined(BOARD_ETH_OSC_ENABLE_PIN)
+static void resetEthernetPhy() {
+  TRACE_STARTUP(PHY_CLOCK_RESET);
+  // LED Lifter v6: keep the external clock off while the PHY reset capacitor
+  // discharges, then enable it and wait until the delayed reset has released.
+  // GPIO0 is the RMII clock input, not a clock output on this board.
+  digitalWrite(BOARD_ETH_OSC_ENABLE_PIN, LOW);
+  pinMode(BOARD_ETH_OSC_ENABLE_PIN, OUTPUT);
+  delay(BOARD_ETH_OSC_LOW_HOLD_MS);
+  digitalWrite(BOARD_ETH_OSC_ENABLE_PIN, HIGH);
+  delay(BOARD_ETH_OSC_READY_MS);
+}
+#endif
+
 void initEthernet() {
   fixtureSetNetStatus(NET_STATUS_CONNECTING);
 #ifdef RAVLIGHT_MODULE_ETHERNET
+  s_ethernetOnly = netConfig.ethernetOnly;
+  if (s_ethernetOnly) {
+    Serial.println("Ethernet-only mode: WiFi radio off");
+    WiFi.mode(WIFI_OFF);
+  }
+#if ESP_ARDUINO_VERSION_MAJOR >= 3
+  Network.onEvent(WiFiEvent);
+#else
   WiFi.onEvent(WiFiEvent);
+#endif
+#ifdef BOARD_ETH_OSC_ENABLE_PIN
+  resetEthernetPhy();
+#endif
 #ifdef BOARD_ETH_POWER_REQUIRES_BOOT
   // QuinLED-ESP32-AE (and a few similar modules) ship the PHY regulator
   // disabled — the Arduino ETH driver expects the rail to be live before
@@ -129,15 +188,50 @@ void initEthernet() {
   digitalWrite(BOARD_ETH_POWER_REQUIRES_BOOT, HIGH);
   delay(50);
 #endif
+  TRACE_STARTUP(ETH_BEGIN);
+  bool started = ETH.begin();
+  if (started) {
+    TRACE_ETH_MILESTONE(BEGIN_OK);
+  } else {
+    TRACE_ETH_MILESTONE(BEGIN_FAILED);
+  }
+  if (!started) {
+    Serial.println("Ethernet driver startup failed (ETH.begin returned false)");
+#if ESP_ARDUINO_VERSION_MAJOR >= 3 && defined(BOARD_ETH_OSC_ENABLE_PIN)
+    // begin() can fail after allocating driver resources. Only repeat the
+    // hardware reset and probe once the failed attempt has been torn down.
+    TRACE_STARTUP(ETH_END);
+    ETH.end();
+    TRACE_ETH_MILESTONE(CLEANUP_RETURNED);
+    if (ETH.handle() == nullptr && ETH.netif() == nullptr) {
+      Serial.println("Resetting Ethernet PHY and retrying driver startup once");
+      resetEthernetPhy();
+      TRACE_STARTUP(ETH_RETRY);
+      started = ETH.begin();
+      if (started) {
+        TRACE_ETH_MILESTONE(RETRY_OK);
+      } else {
+        TRACE_ETH_MILESTONE(RETRY_FAILED);
+        Serial.println("Ethernet driver retry failed");
+      }
+    } else {
+      Serial.println("Ethernet cleanup incomplete; skipping driver retry");
+    }
+#endif
+    if (!started) {
+      Serial.println("Ethernet driver unavailable");
+      initWiFi(netConfig.wifiSSID.c_str(), netConfig.wifiPassword.c_str());
+      return;
+    }
+  }
+
   if (!netConfig.dhcp) {
-    ETH.begin();
+    TRACE_STARTUP(ETH_CONFIG);
     IPAddress localIP, subnet, gateway;
     localIP.fromString(netConfig.ip.c_str());
     subnet.fromString(netConfig.subnet.c_str());
     gateway.fromString(netConfig.gateway.c_str());
     ETH.config(localIP, gateway, subnet);
-  } else {
-    ETH.begin();
   }
   Serial.println("Ethernet initialized, waiting for link...");
   String hostname = "Ravlight-" + setConfig.ID_fixture;
@@ -154,6 +248,7 @@ void initEthernet() {
   // than before — if Axon/Octa/QuinLED-ESP32-AE units start falling back
   // to WiFi on cold boot with a good cable, raise this back toward 5000.
   unsigned long ethWaitStart = millis();
+  TRACE_STARTUP(ETH_LINK_WAIT);
   while (!ethConnected && millis() - ethWaitStart < 3500) {
     // setup() hasn't returned yet — the main loop() (and handleDMX(), which
     // normally drives the status LED) isn't running. Pump it directly here
@@ -163,7 +258,7 @@ void initEthernet() {
     delay(100);
   }
   if (!ethConnected) {
-    Serial.println("Ethernet link timeout, starting WiFi");
+    Serial.println("Ethernet link timeout");
     initWiFi(netConfig.wifiSSID.c_str(), netConfig.wifiPassword.c_str());
   }
 #else
@@ -174,6 +269,7 @@ void initEthernet() {
 
 
 void initWiFi(const char* ssid, const char* password) {
+  if (!wifiRadioAllowed()) return;
   fixtureSetNetStatus(NET_STATUS_CONNECTING);
   if (netConfig.wifiSSID.length() > 0 && netConfig.wifiPassword.length() > 0) {
     Serial.println("WiFi STA starting");
@@ -241,6 +337,7 @@ void initWiFi(const char* ssid, const char* password) {
 
 
 void initWifiAP() {
+  if (!wifiRadioAllowed()) return;
   if (!WifiAPMode) {
     fixtureSetNetStatus(NET_STATUS_AP_MODE);
     WiFi.mode(WIFI_AP_STA);
@@ -248,8 +345,8 @@ void initWifiAP() {
     char apName[20];
     snprintf(apName, sizeof(apName), "%s-%s", PROJECT_NAME, setConfig.ID_fixture.c_str());
     WiFi.softAP(apName, "123456789", AP_CHANNEL);
-    netConfig.currentip = WiFi.softAPIP().toString();
-    Serial.printf("WiFi AP: %s, IP: %s\n", apName, netConfig.currentip.c_str());
+    publishNetworkAddress(WiFi.softAPIP());
+    Serial.printf("WiFi AP: %s, IP: %s\n", apName, networkAddress().c_str());
     WifiAPMode = true;
     setMDNSHost(setConfig.ID_fixture);
     esp_wifi_set_promiscuous(true);
@@ -262,16 +359,21 @@ void initWifiAP() {
 }
 
 void checkNetwork() {
+  const bool changed = interfaceChanged.exchange(false);
+  serviceDmxTransport(changed);
+  if (changed) fixtureSetNetStatus(networkIPv4() ? NET_STATUS_CONNECTED : NET_STATUS_CONNECTING);
+  if (mdnsRefresh.exchange(false) && networkIPv4()) refreshMDNSHost(configAnnouncement().id);
 #ifdef RAVLIGHT_MODULE_ETHERNET
+  if (wifiScanReconnect.exchange(false) && wifiRadioAllowed() && !ethConnected && !WifiAPMode)
+    initWiFi(netConfig.wifiSSID.c_str(), netConfig.wifiPassword.c_str());
   // Deferred WiFi fallback after ETH cable unplug. The event handler only
   // sets a timestamp; we wait the debounce window to ride out cable
   // wiggles, then bring up WiFi STA. If WiFi STA is already up (e.g. the
   // device booted on WiFi and ETH just dropped without ever being primary)
   // we skip — it's already serving requests.
-  if (s_eth_lost_ms != 0 && !ethConnected &&
-      millis() - s_eth_lost_ms > ETH_FALLBACK_DEBOUNCE_MS) {
-    uint32_t lost = s_eth_lost_ms;
-    s_eth_lost_ms = 0;
+  uint32_t lost = s_eth_lost_ms.load();
+  if (wifiRadioAllowed() && lost && !ethConnected &&
+      millis() - lost > ETH_FALLBACK_DEBOUNCE_MS && s_eth_lost_ms.compare_exchange_strong(lost, 0)) {
     if (WiFi.status() != WL_CONNECTED && !WifiAPMode) {
       Serial.printf("[NET] ETH down %u ms — falling back to WiFi STA\n",
                     (unsigned)(millis() - lost));
@@ -291,6 +393,7 @@ void checkNetwork() {
 }
 
 void scanWiFiNetworks() {
+  if (!wifiRadioAllowed()) return;
   Serial.println("Scanning for WiFi networks...");
   WiFi.scanNetworks(true, false, true);
   WiFiScanStatus = WiFi.scanComplete();
@@ -311,7 +414,11 @@ void printScannedNetworks(uint16_t networksFound) {
   WiFiScanStatus = 0;
 }
 
-void setMDNSHost(const String& fixtureID) {
+void setMDNSHost(const String&) {
+  mdnsRefresh.store(true);
+}
+
+static void refreshMDNSHost(const String& fixtureID) {
   String mdnsName = "rav" + fixtureID;
   // Called again on every link event (ETH up, WiFi up, AP up) and after a
   // rename. The responder keeps its service records across begin(), so
@@ -345,6 +452,7 @@ void suspendWiFiSTA() {
 }
 
 void resumeWiFiSTA() {
+  if (!wifiRadioAllowed()) return;
   WiFi.reconnect();
   Serial.println("[NET] WiFi STA reconnecting after ESP-NOW scan");
 }

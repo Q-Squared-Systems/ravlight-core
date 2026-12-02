@@ -91,10 +91,27 @@
             const rel = $('oReleaseBtn');
             if (rel) {
                 const ov = !!s.override;
-                rel.disabled = !ov;
+                rel.disabled = !ov || (s.driverRelease && s.driverRelease !== 'normal');
                 rel.textContent = ov ? 'Release to DMX' : 'DMX Mode';
                 rel.classList.toggle('ov-active', ov);
             }
+            const release = $('oDriverReleaseBtn');
+            if (release && s.driverRelease) {
+                const state = s.driverRelease;
+                const canRelease = !s.busy && ['idle', 'fault'].includes(s.state) &&
+                    ['idle', 'waiting_for_dmx', 'failed_latched'].includes(s.gravityRecovery);
+                release.hidden = false;
+                release.dataset.state = state;
+                release.disabled = state !== 'released' && (state !== 'normal' || !canRelease);
+                release.textContent = {
+                    normal: 'Release Driver', releasing: 'Releasing…',
+                    released: 'Hold at Home', restoring: 'Restoring Hold…'
+                }[state];
+                setText('oDriverReleaseStatus', state === 'released' ?
+                    'Driver off. Confirm the bulb is at the bottom before restoring hold.' : '');
+            }
+            setText('oPassiveBrakeStatus', s.passiveBrakeTest === 'restore_failed' ?
+                'Holding current restore could not be verified.' : '');
         }).catch(() => { /* transient */ });
     }
 
@@ -370,9 +387,12 @@
         // action buttons (inside the card)
         h += '  <div style="display:flex;gap:6px;margin-top:8px;flex-wrap:wrap">';
         h += '    <button type="button" id="oReleaseBtn" class="act-btn" style="border-radius:var(--r);padding:7px 6px;font-size:11px" onclick="orionPost(\'/release-dmx\')" disabled>Release to DMX</button>';
+        h += '    <button type="button" id="oDriverReleaseBtn" class="act-btn" style="border-radius:var(--r);padding:7px 6px;font-size:11px" onclick="orionDriverRelease()" hidden disabled>Release Driver</button>';
         h += '    <button type="button" class="act-btn" style="border-radius:var(--r);padding:7px 6px;font-size:11px" onclick="orionPost(\'/clearfault\')">Clear Fault</button>';
         h += '    <button type="button" class="act-btn" style="border-radius:var(--r);padding:7px 6px;font-size:11px;background:var(--red);color:#fff;border-color:var(--red);font-weight:700;letter-spacing:.05em" onclick="orionPost(\'/estop\')">E-STOP</button>';
         h += '    <button type="button" class="act-btn" style="border-radius:var(--r);padding:7px 6px;font-size:11px" onclick="orionPost(\'/highlight\')">Highlight</button>';
+        h += '    <span id="oPassiveBrakeStatus" role="status"></span>';
+        h += '    <span id="oDriverReleaseStatus" role="status"></span>';
         h += '  </div>';
         h += '  <div style="height:8px"></div>';
         h += '  <div class="ovhub">';
@@ -769,7 +789,7 @@
     // (raw step target). The backend enters manual override on the first
     // call — same as /jog — so DMX won't fight the drag; the operator hits
     // "Release to DMX" (see oReleaseBtn state above) to hand control back.
-    let _dragging = false, _dragLastSent = 0;
+    let _dragging = false, _dragLastSent = 0, _dragErrorShown = false;
 
     // Convert a pointer Y into a raw step target using the same track
     // geometry as updateTravelViz(), and paint the load/cable optimistically
@@ -794,15 +814,27 @@
         return Math.round(sign * f * travelSteps);
     }
 
-    function orionMoveTo(steps) {
+    async function orionMoveTo(steps) {
         const fd = new FormData();
         fd.append('pos', steps);
-        fetch('/moveto', {method: 'POST', body: fd}).catch(() => {});
+        let message;
+        try {
+            const response = await fetch('/moveto', {method: 'POST', body: fd});
+            if (response.ok) return;
+            message = await response.text();
+        } catch {
+            message = 'Could not reach the motor controller';
+        }
+        if (!_dragErrorShown) {
+            _dragErrorShown = true;
+            showToast(message || 'Position request failed');
+        }
     }
 
     window.orionDragStart = function (e) {
         e.preventDefault();
         _dragging = true;
+        _dragErrorShown = false;
         const load = document.getElementById('ovLoad');
         if (load && load.setPointerCapture) { try { load.setPointerCapture(e.pointerId); } catch (err) {} }
         document.addEventListener('pointermove', orionDragMove);
@@ -839,6 +871,24 @@
         fetch(path, {method: 'POST'}).then(r => {
             if (!r.ok) showToast(path + ' failed');
         }).catch(() => showToast(path + ' error'));
+    };
+
+    window.orionDriverRelease = async function () {
+        const button = $('oDriverReleaseBtn');
+        if (!button || button.disabled) return;
+        const hold = button.dataset.state === 'released';
+        const prompt = hold ? 'Is the bulb fully down at its physical home position?' :
+            'Turn off the motor driver? The bulb may descend immediately.';
+        if (!window.confirm(prompt)) return;
+        button.disabled = true;
+        try {
+            const response = await fetch(hold ? '/hold-at-home' : '/release-driver', {method: 'POST'});
+            if (!response.ok) showToast(await response.text());
+        } catch {
+            showToast('Could not reach the motor controller');
+        } finally {
+            pollStatus();
+        }
     };
 
     let _jogInterval = null;
@@ -1038,8 +1088,9 @@
         // Skipped while the operator is actively dragging the load block —
         // orionDragMove() already drives ovLoad/ovCable optimistically, and a
         // stale poll sample landing mid-drag would fight the pointer.
+        let oob = false;
         if (!_dragging) {
-            let f = 0, oob = false;
+            let f = 0;
             if (s && s.positionCm != null) {
                 const travelCm = displayToCm(String(travel)) || 0;
                 f = travelCm > 0 ? Math.abs(s.positionCm) / travelCm : 0;

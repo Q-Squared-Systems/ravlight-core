@@ -1,12 +1,8 @@
 #pragma once
 // LED Lifter v5 — custom board with ESP32-WROOM-32E, LAN8720, TMC2209 on-board
-// 8 MB Flash, 24 V stepper supply.
-// 2026-07-22: corrected — WROOM-32E has NO PSRAM (that's a WROVER-only
-// feature). This board file previously claimed "2 MB PSRAM" in error, and
-// platformio.ini's env:led_lifter_v5_orion had `board_build.psram = enabled`
-// as a result — a no-op on this hardware (ESP-IDF just doesn't find the
-// chip and continues without it). See [[project_open_issues]] for the same
-// doc-vs-hardware mismatch pattern already found on Axon (DE/RE schematic).
+// 8 MB flash, 2 MB PSRAM, 24 V stepper supply.
+// The N8R2 module variant includes 2 MB of in-package PSRAM. GPIO16 is used
+// internally by that memory and is therefore unavailable as a board I/O.
 
 #define BOARD_NAME  "LED Lifter v5"
 #define HW_VERSION  "v5"
@@ -15,13 +11,23 @@
 #define RAVLIGHT_HAS_ETHERNET
 #define RAVLIGHT_HAS_MOTOR
 
-// Ethernet — LAN8720 (verify ETH_CLK_MODE from schematic; assuming GPIO17_OUT)
+// Ethernet — LAN8720 with an external 50 MHz oscillator shared by the PHY
+// XTAL1/CLKIN input and ESP32 GPIO0. The oscillator is held off while EN is
+// low so GPIO0 remains usable as a boot strap and programming input.
+//
+// This was GPIO17_OUT until somebody read the schematic: that setting clocks
+// the MAC from the ESP32's own APLL while the PHY keeps running off the
+// board oscillator, so the two ends of an interface that must share a clock
+// were running on separate ones. It linked up anyway — two 50 MHz sources
+// drift slowly past each other, which looks like a working link until the
+// phase walks into the sampling window. Traced and tested on hardware by
+// @cutmoney (PR #4).
 #define ETH_PHY_TYPE    ETH_PHY_LAN8720
 #define ETH_PHY_ADDR    0
 #define ETH_PHY_MDC     23
 #define ETH_PHY_MDIO    18
 #define ETH_PHY_POWER   -1
-#define ETH_CLK_MODE    ETH_CLOCK_GPIO17_OUT
+#define ETH_CLK_MODE    ETH_CLOCK_GPIO0_IN
 
 // TMC2209 — pins as per LED Lifter v5 schematic
 // WARNING: IO12 (STEP) is the ESP32 flash voltage strap pin.
@@ -47,11 +53,9 @@
 // See orionStepsPerCm() in the Orion fixture.
 
 // ── Addressable LED outputs (optional, Orion drives them alongside the motor) ──
-// WS281x strips on these GPIOs, per-output config from the web UI (Elyon-style).
-// PLACEHOLDER PINS — confirm against the real LED Lifter v5 routing. Free GPIO
-// candidates after excluding: RMII (19,21,22,25,26,27), MDC/MDIO/clk (18,23,17),
-// flash (6-11), motor (12,13,14,32,33,34), UART0 serial (1,3). GPIO 0/2/5/15 are
-// boot-strap pins (usable as output after boot — don't let the strip pull them at
-// reset). Set HW_LED_OUTPUT_COUNT to the number of outputs you actually wire.
-static const int HW_LED_OUTPUT_PINS[] = { 4, 16, 5, 15 };
+// Physical LED connector order, confirmed against the LED Lifter schematic:
+// LED1 = GPIO15, LED2 = GPIO4, LED3 = GPIO2, LED4 = GPIO5.
+// GPIO2/5/15 are boot-strap pins, but the board's level-shifter inputs do not
+// override their reset state. GPIO16 is unavailable because N8R2 PSRAM uses it.
+static const int HW_LED_OUTPUT_PINS[] = { 15, 4, 2, 5 };
 #define HW_LED_OUTPUT_COUNT  4

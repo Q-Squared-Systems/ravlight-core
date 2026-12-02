@@ -261,6 +261,9 @@ struct OrionConfig {
 };
 
 extern OrionConfig orionConfig;
+#ifdef RAVLIGHT_ORION_COMPACT_DMX_POOL
+bool orionReserveDmxPatch(uint16_t motorUniverse, const led_output_cfg_t* outputs, uint8_t outputCount);
+#endif
 
 // Steps per cm of real fixture travel, derived from the mechanical calibration.
 float orionStepsPerCm();
@@ -274,6 +277,21 @@ IMotorDriver* orionGetDriver();
 // (SG ring-buffer dump). Returns nullptr if the backend isn't TMC2209.
 class Tmc2209LocalDriver;
 Tmc2209LocalDriver* orionGetTmcDriver();
+#ifdef RAVLIGHT_ORION_GRAVITY_RECOVERY
+const char* orionGravityRecoveryStatus();
+const char* orionGravityRecoveryFailure();
+bool orionGravityReturnInProgress();
+void orionQueueWebPosition(int32_t position);
+bool orionRequestDriverRelease();
+bool orionRequestHoldAtHome();
+const char* orionDriverReleaseStatus();
+#endif
+#ifdef HW_MOTOR_PASSIVE_BRAKE_TEST
+bool orionStartPassiveBrakeTest();
+bool orionStopPassiveBrakeTest(bool emergency = false);
+bool orionPassiveBrakeTestBusy(bool allowHomedWebPosition = false);
+const char* orionPassiveBrakeTestStatus();
+#endif
 
 // Re-pushes homingDirection (and the rest of the homing block) to the TMC2209
 // backend at runtime — called by /save when the user changes the direction.

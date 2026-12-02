@@ -29,7 +29,7 @@ static void handle(String line) {
 
     } else if (line == "status") {
         Serial.printf("fw=%s mode=%s ip=%s heap=%u espnow=%d id=%s\n",
-                      FW_VERSION, getConnectionMode(), netConfig.currentip.c_str(),
+                      FW_VERSION, getConnectionMode(), networkAddress().c_str(),
                       (unsigned)ESP.getFreeHeap(), netConfig.espnowEnabled ? 1 : 0,
                       setConfig.ID_fixture.c_str());
 

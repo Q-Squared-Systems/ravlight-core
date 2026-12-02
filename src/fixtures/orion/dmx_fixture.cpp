@@ -12,6 +12,7 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 #include <esp_log.h>
+#include <atomic>
 
 static const char* TAG = "ORION";
 
@@ -43,20 +44,21 @@ static bool     g_wd_action_fired  = false; // watchdog action fires once per ex
 // at its own DMX channel). Exposed via /motorstatus, used to gate jog/setlimit.
 // Note: "DMX active" (traffic alive) lives in dmx_manager core — use dmxIsActive().
 static uint8_t  g_last_dmx_enable  = 0;
-static int32_t  g_dmx_last_target  = INT32_MIN;  // dead-zone tracking for handleDMX
-static uint8_t  g_dmx_last_speed_b = 0xFF;        // sentinel: force first apply
-static uint8_t  g_dmx_last_accel_b = 0xFF;        // sentinel: force first apply
+static std::atomic<int32_t> g_dmx_last_target{INT32_MIN};  // dead-zone tracking for handleDMX
+static int16_t g_dmx_last_speed_b = -1;
+static int16_t g_dmx_last_accel_b = -1;
+static std::atomic<bool> g_dmx_handoff_pending{false};
 
 // Manual override: once the operator jogs from the UI, DMX position commands
 // are suppressed until /release-dmx is called. Enable/Function bytes still apply
 // so the console can still e-stop or trigger homing if needed.
-static bool     g_manual_override  = false;
+static std::atomic<bool> g_manual_override{false};
 
 // Commands posted from webserver callbacks (core 0) and processed by the motor
 // task (core 1) at the top of each cycle — avoids concurrent UART access and
 // driver state mutations from two cores at the same time.
 // Bits: bit 0 = clear fault (+ maybe home), bit 1 = apply motor currents.
-static volatile uint8_t g_motor_cmd = 0;
+static std::atomic<uint8_t> g_motor_cmd{0};
 #define MOTOR_CMD_CLEAR_FAULT    0x01u
 #define MOTOR_CMD_APPLY_CURRENTS 0x02u
 
@@ -515,6 +517,338 @@ static void updateSgSweep() {
 
 // ── Motor update task — pinned to core 1, high priority ─────────────────────
 
+#ifdef RAVLIGHT_ORION_GRAVITY_RECOVERY
+enum class GravityRecovery : uint8_t {
+    IDLE, STOPPING, RETURNING, WAIT_FRAME, RESUMING, ABORT, FAILED
+};
+static std::atomic<GravityRecovery> g_recovery{GravityRecovery::IDLE};
+static std::atomic<uint32_t> g_recovery_frame_cutoff{0};
+static std::atomic<int32_t> g_recovery_resume_target{0};
+static std::atomic<const char*> g_recovery_failure{nullptr};
+enum class DriverRelease : uint8_t { NORMAL, REQUESTED, RELEASED, HOLD_REQUESTED };
+static std::atomic<DriverRelease> g_driver_release{DriverRelease::NORMAL};
+static std::atomic<bool> g_release_requires_dmx_handoff{false};
+static portMUX_TYPE g_web_position_lock = portMUX_INITIALIZER_UNLOCKED;
+static bool g_web_position_pending = false;
+static int32_t g_web_position = 0;
+// The main loop owns web position dispatch and DMX position dispatch.
+static bool g_web_position_took_recovery_control = false;
+
+void orionQueueWebPosition(int32_t position) {
+    portENTER_CRITICAL(&g_web_position_lock);
+    g_web_position = position;
+    g_web_position_pending = true;
+    portEXIT_CRITICAL(&g_web_position_lock);
+}
+
+const char* orionGravityRecoveryFailure() {
+    return g_recovery_failure.load();
+}
+
+bool orionGravityReturnInProgress() {
+    const auto state = g_recovery.load();
+    return state == GravityRecovery::STOPPING || state == GravityRecovery::RETURNING ||
+           state == GravityRecovery::ABORT;
+}
+
+const char* orionGravityRecoveryStatus() {
+    switch (g_recovery.load()) {
+        case GravityRecovery::STOPPING:   return "stopping";
+        case GravityRecovery::RETURNING:  return "returning_home";
+        case GravityRecovery::WAIT_FRAME: return "waiting_for_dmx";
+        case GravityRecovery::RESUMING:   return "resuming";
+        case GravityRecovery::ABORT:      return "stopping";
+        case GravityRecovery::FAILED:     return "failed_latched";
+        default:                          return "idle";
+    }
+}
+
+static bool validGravityTravel() {
+    // Home is the crossover. Exactly one endpoint must be zero.
+    return (orionConfig.downPosition == 0) != (orionConfig.upPosition == 0);
+}
+
+static bool recoveryFrameCanResume(uint32_t frame, uint32_t cutoff, uint32_t now) {
+    return frame && static_cast<int32_t>(frame - cutoff) > 0 &&
+           now - frame <= ORION_DMX_WATCHDOG_MS;
+}
+
+static bool requestGravityRecovery() {
+    auto state = GravityRecovery::IDLE;
+    if (!g_recovery.compare_exchange_strong(state, GravityRecovery::STOPPING)) return false;
+    g_motor_cmd.fetch_and(static_cast<uint8_t>(~MOTOR_CMD_CLEAR_FAULT));
+    return true;
+}
+
+// Only the motor task runs the release and writes driver registers.
+static bool serviceGravityRecovery() {
+    using Progress = Tmc2209LocalDriver::BrakeProgress;
+    using Recovery = GravityRecovery;
+    static bool braking = false;
+    static uint32_t stopStarted = 0;
+    static uint32_t settledSince = 0;
+    static uint32_t resumeIdleSince = 0;
+    const auto state = g_recovery.load();
+    const auto motor = g_tmc->getStatus();
+    const uint32_t now = millis();
+    constexpr uint8_t stall = static_cast<uint8_t>(MotorFault::STALL);
+
+    if (state == Recovery::IDLE) {
+        if (motor.state == MotorState::FAULT && motor.fault_flags == stall &&
+            orionConfig.autoRehomeOnStall && orionConfig.dropAndRehome &&
+            !orionConfig.keepHomeOnStall && !g_manual_override) {
+            requestGravityRecovery();
+            return true;
+        }
+        return false;
+    }
+    if (state == Recovery::FAILED) return true;
+
+    if (state == Recovery::WAIT_FRAME || state == Recovery::RESUMING) {
+        if (motor.state == MotorState::FAULT || motor.fault_flags || !motor.homed) {
+            g_tmc->estop();
+            g_recovery_failure.store(state == Recovery::RESUMING ?
+                                     "fault_during_resumed_move" : "fault_before_resume");
+            g_recovery.store(Recovery::FAILED);
+            return true;
+        }
+        if (state == Recovery::RESUMING) {
+            if (motor.state == MotorState::IDLE && !g_tmc->isBusy() &&
+                motor.position == g_recovery_resume_target.load()) {
+                if (!resumeIdleSince) resumeIdleSince = now;
+                if (now - resumeIdleSince >= 1000) {
+                    auto expected = Recovery::RESUMING;
+                    g_recovery.compare_exchange_strong(expected, Recovery::IDLE);
+                }
+            } else {
+                resumeIdleSince = 0;
+            }
+        } else {
+            resumeIdleSince = 0;
+        }
+        return false;
+    }
+
+    const char* failure = "aborted";
+    if (state == Recovery::STOPPING) {
+        failure = "could_not_start_braked_return";
+        if (!stopStarted) stopStarted = now;
+        if (validGravityTravel() && now - stopStarted < 3000) {
+            if (g_tmc->isBusy() || motor.speed != 0) {
+                settledSince = 0;
+                return true;
+            }
+            if (!settledSince) settledSince = now;
+            if (now - settledSince < 500) return true;
+
+            if ((motor.state == MotorState::IDLE && !motor.fault_flags) ||
+                (motor.state == MotorState::FAULT && motor.fault_flags == stall &&
+                 g_tmc->verifyRecoveryDriver() && g_tmc->clearFault())) {
+                braking = g_tmc->beginPassiveBrakeTest(true);
+            }
+            stopStarted = settledSince = 0;
+            if (braking) {
+                auto expected = Recovery::STOPPING;
+                g_recovery.compare_exchange_strong(expected, Recovery::RETURNING);
+                return true;
+            }
+        }
+    } else if (state == Recovery::RETURNING) {
+        const auto progress = g_tmc->updatePassiveBrakeTest();
+        if (progress == Progress::RUNNING) return true;
+
+        const bool restored = g_tmc->endPassiveBrakeTest();
+        braking = false;
+        if (!restored) failure = "hold_restore_failed";
+        else if (progress == Progress::FAILED) failure = "brake_ramp_failed";
+        else if (g_recovery.load() == Recovery::RETURNING) failure = "post_return_check_failed";
+        if (progress == Progress::COMPLETE && restored && validGravityTravel() &&
+            g_tmc->verifyRecoveryDriver() && g_recovery.load() == Recovery::RETURNING) {
+            g_tmc->setHomePosition();
+            g_homing_done_ms = millis();
+            g_recovery_frame_cutoff.store(g_homing_done_ms);
+            auto expected = Recovery::RETURNING;
+            if (g_recovery.compare_exchange_strong(expected, Recovery::WAIT_FRAME))
+                return true;
+        }
+    }
+
+    if (braking) {
+        if (!g_tmc->endPassiveBrakeTest()) failure = "hold_restore_failed";
+        braking = false;
+    }
+    stopStarted = settledSince = resumeIdleSince = 0;
+    g_tmc->estop();
+    g_recovery_failure.store(failure);
+    g_recovery.store(Recovery::FAILED);
+    return true;
+}
+#endif
+
+#ifdef HW_MOTOR_PASSIVE_BRAKE_TEST
+enum class BrakeTest : uint8_t { IDLE, PENDING, RUNNING, STOP, ESTOP, REFUSED, FAILED, RESTORE_FAILED };
+static std::atomic<BrakeTest> g_brake_test{BrakeTest::IDLE};
+
+static bool brakeTestBusy(BrakeTest state) {
+    return state != BrakeTest::IDLE && state != BrakeTest::REFUSED && state != BrakeTest::FAILED;
+}
+
+bool orionPassiveBrakeTestBusy(bool allowHomedWebPosition) {
+#ifdef RAVLIGHT_ORION_GRAVITY_RECOVERY
+    if (g_driver_release.load() != DriverRelease::NORMAL) return true;
+    const auto recovery = g_recovery.load();
+    if (recovery != GravityRecovery::IDLE &&
+        !(allowHomedWebPosition && recovery == GravityRecovery::WAIT_FRAME)) return true;
+#else
+    (void)allowHomedWebPosition;
+#endif
+    return brakeTestBusy(g_brake_test.load());
+}
+
+const char* orionPassiveBrakeTestStatus() {
+    switch (g_brake_test.load()) {
+        case BrakeTest::IDLE:           return "idle";
+        case BrakeTest::PENDING:        return "starting";
+        case BrakeTest::RUNNING:        return "running";
+        case BrakeTest::STOP:
+        case BrakeTest::ESTOP:          return "stopping";
+        case BrakeTest::REFUSED:        return "refused";
+        case BrakeTest::FAILED:         return "failed";
+        case BrakeTest::RESTORE_FAILED: return "restore_failed";
+    }
+    return "idle";
+}
+
+bool orionStartPassiveBrakeTest() {
+    if (!g_tmc || orionPassiveBrakeTestBusy() || (dmxIsActive() && orionDmxLastEnable() != 0)) return false;
+    BrakeTest state = g_brake_test.load();
+    return !brakeTestBusy(state) && g_brake_test.compare_exchange_strong(state, BrakeTest::PENDING);
+}
+
+bool orionStopPassiveBrakeTest(bool emergency) {
+#ifdef RAVLIGHT_ORION_GRAVITY_RECOVERY
+    if (emergency) {
+        auto recovery = g_recovery.load();
+        while (recovery != GravityRecovery::IDLE && recovery != GravityRecovery::FAILED) {
+            if (g_recovery.compare_exchange_weak(recovery, GravityRecovery::ABORT)) return true;
+        }
+    }
+#endif
+    BrakeTest state = g_brake_test.load();
+    while (state == BrakeTest::PENDING || state == BrakeTest::RUNNING || state == BrakeTest::STOP) {
+        const BrakeTest next = emergency ? BrakeTest::ESTOP : BrakeTest::STOP;
+        if (g_brake_test.compare_exchange_weak(state, next)) return true;
+    }
+    return state == BrakeTest::ESTOP || state == BrakeTest::RESTORE_FAILED;
+}
+
+static bool servicePassiveBrakeTest() {
+    static bool engaged = false;  // Only the motor task touches the TMC2209.
+    BrakeTest state = g_brake_test.load();
+    if (!brakeTestBusy(state)) return false;
+    if (state == BrakeTest::RESTORE_FAILED) return true;
+
+    BrakeTest result = BrakeTest::IDLE;
+    if (state == BrakeTest::PENDING) {
+        if (!g_brake_test.compare_exchange_strong(state, BrakeTest::RUNNING)) return true;
+        const bool sweep_active = g_sweep_phase == SgSweepPhase::PRE_POSITION ||
+                                  g_sweep_phase == SgSweepPhase::RUN_BIN;
+        result = BrakeTest::REFUSED;
+        const MotorStatus status = g_tmc->getStatus();
+        if (status.state == MotorState::IDLE && !status.fault_flags &&
+            !sweep_active && !g_home_at_boot_at_ms && !g_drop_rehome_at_ms &&
+            !(g_motor_cmd.load() & MOTOR_CMD_CLEAR_FAULT) &&
+            !(dmxIsActive() && orionDmxLastEnable() != 0)) {
+            engaged = g_tmc->beginPassiveBrakeTest();
+            if (engaged) {
+                orionEnterManualOverride();
+                return true;
+            }
+            if (g_tmc->getStatus().state == MotorState::FAULT) result = BrakeTest::RESTORE_FAILED;
+        }
+    } else if (engaged) {
+        if (state == BrakeTest::RUNNING) {
+            const auto progress = g_tmc->updatePassiveBrakeTest();
+            if (progress == Tmc2209LocalDriver::BrakeProgress::RUNNING) return true;
+            if (progress == Tmc2209LocalDriver::BrakeProgress::FAILED) result = BrakeTest::FAILED;
+        }
+        if (!g_tmc->endPassiveBrakeTest()) result = BrakeTest::RESTORE_FAILED;
+        engaged = false;
+    }
+
+    if (g_brake_test.exchange(result) == BrakeTest::ESTOP && result != BrakeTest::RESTORE_FAILED)
+        g_tmc->estop();
+    return true;
+}
+#endif
+
+#ifdef RAVLIGHT_ORION_GRAVITY_RECOVERY
+static bool canReleaseDriver() {
+    if (!g_tmc || brakeTestBusy(g_brake_test.load()) || g_tmc->isBusy()) return false;
+    const auto recovery = g_recovery.load();
+    const auto motor = g_tmc->getStatus();
+    return (recovery == GravityRecovery::IDLE || recovery == GravityRecovery::WAIT_FRAME ||
+            recovery == GravityRecovery::FAILED) &&
+           (motor.state == MotorState::IDLE || motor.state == MotorState::FAULT) && motor.speed == 0;
+}
+
+bool orionRequestDriverRelease() {
+    auto state = DriverRelease::NORMAL;
+    return canReleaseDriver() &&
+           g_driver_release.compare_exchange_strong(state, DriverRelease::REQUESTED);
+}
+
+bool orionRequestHoldAtHome() {
+    auto state = DriverRelease::RELEASED;
+    return g_driver_release.compare_exchange_strong(state, DriverRelease::HOLD_REQUESTED);
+}
+
+const char* orionDriverReleaseStatus() {
+    switch (g_driver_release.load()) {
+        case DriverRelease::REQUESTED: return "releasing";
+        case DriverRelease::RELEASED: return "released";
+        case DriverRelease::HOLD_REQUESTED: return "restoring";
+        default: return "normal";
+    }
+}
+
+static bool serviceDriverRelease() {
+    switch (g_driver_release.load()) {
+        case DriverRelease::NORMAL:
+            return false;
+        case DriverRelease::REQUESTED:
+            if (!canReleaseDriver()) {
+                g_driver_release.store(DriverRelease::NORMAL);
+                return false;
+            }
+            g_release_requires_dmx_handoff.store(true);
+            orionEnterManualOverride();
+            g_motor_cmd.fetch_and(static_cast<uint8_t>(~MOTOR_CMD_CLEAR_FAULT));
+            g_home_at_boot_at_ms = g_drop_rehome_at_ms = 0;
+            orionAbortSgSweep();
+            g_tmc->hardStop();
+            g_tmc->driverOff();
+            g_driver_release.store(DriverRelease::RELEASED);
+            return true;
+        case DriverRelease::HOLD_REQUESTED:
+            if (!g_tmc->clearFault() || !g_tmc->verifyRecoveryDriver()) {
+                g_tmc->driverOff();
+                g_driver_release.store(DriverRelease::RELEASED);
+                return true;
+            }
+            g_tmc->setHomePosition();
+            g_homing_done_ms = millis();
+            g_recovery_failure.store(nullptr);
+            g_recovery.store(GravityRecovery::IDLE);
+            g_driver_release.store(DriverRelease::NORMAL);
+            return true;
+        case DriverRelease::RELEASED:
+            return true;
+    }
+    return false;
+}
+#endif
+
 static void motorTask(void* arg) {
     (void)arg;
     const TickType_t delay = 1;   // 1 tick = ~1 ms with default config
@@ -522,13 +856,35 @@ static void motorTask(void* arg) {
 
     for (;;) {
         if (g_driver) {
+#ifdef RAVLIGHT_ORION_GRAVITY_RECOVERY
+            if (serviceDriverRelease()) {
+                vTaskDelay(delay);
+                continue;
+            }
+#endif
+#ifdef HW_MOTOR_PASSIVE_BRAKE_TEST
+            if (servicePassiveBrakeTest()) {
+                vTaskDelay(delay);
+                continue;
+            }
+#endif
+#ifdef RAVLIGHT_ORION_GRAVITY_RECOVERY
+            if (serviceGravityRecovery()) {
+                vTaskDelay(delay);
+                continue;
+            }
+            if (g_recovery.load() != GravityRecovery::IDLE) {
+                g_driver->update();
+                vTaskDelay(delay);
+                continue;
+            }
+#endif
             // ── Deferred commands from webserver callbacks (core 0) ──────────
             // These involve UART writes or multi-field state mutations — unsafe
             // to call from core 0 while update() runs on core 1. Read and clear
-            // atomically (8-bit access is atomic on ESP32).
-            uint8_t cmd = g_motor_cmd;
+            // atomically.
+            const uint8_t cmd = g_motor_cmd.exchange(0);
             if (cmd) {
-                g_motor_cmd = 0;
                 if (cmd & MOTOR_CMD_CLEAR_FAULT) {
                     if (g_driver->clearFault()) {
                         ESP_LOGI(TAG, "fault cleared (deferred from UI/DMX)");
@@ -538,6 +894,9 @@ static void motorTask(void* arg) {
                         // auto-recovery: the position reference survived the
                         // stall (worm gear), so there is nothing to re-home.
                         if (orionConfig.autoRehomeOnStall && !orionConfig.manualMode
+#ifdef RAVLIGHT_ORION_GRAVITY_RECOVERY
+                            && !orionConfig.dropAndRehome
+#endif
                             && !orionConfig.keepHomeOnStall) {
                             if (orionConfig.dropAndRehome) {
                                 // Controlled-drop recovery: de-energise the
@@ -619,7 +978,12 @@ void initFixture() {
              orionConfig.personality, orionConfig.positionStart,
              orionConfig.controlStart, dmxConfig.startUniverse);
 
+#ifdef RAVLIGHT_ORION_COMPACT_DMX_POOL
+    if (!registerDmxUniverse(dmxConfig.startUniverse))
+        ESP_LOGE(TAG, "Motor DMX unavailable: universe registration failed");
+#else
     registerDmxUniverse(dmxConfig.startUniverse);
+#endif
 
 #ifdef ORION_HAS_LED
     // LED strip outputs — init BEFORE the motor so they work even if the motor
@@ -629,13 +993,21 @@ void initFixture() {
         const led_output_cfg_t& cfg = orionConfig.ledOutputs[i];
         if (cfg.pixel_count == 0) continue;                                  // disabled
         if (cfg.protocol == LED_PWM || cfg.protocol == LED_RELAY) continue;  // pixel outputs only
+#ifdef RAVLIGHT_ORION_COMPACT_DMX_POOL
+        if (!orionReserveDmxPatch(dmxConfig.startUniverse, &cfg, 1)) {
+            ESP_LOGE(TAG, "LED ch%d unavailable: DMX universe registration failed", i);
+            continue;
+        }
+#endif
         uint8_t ch_pp = led_ch_per_pixel(cfg.protocol);
         esp_err_t err = led_output_init(&ledStrips[i], HW_LED_OUTPUT_PINS[i], cfg.pixel_count,
-                                        (rmt_channel_t)i, 1, ch_pp);
+                                        i, 1, ch_pp);
         if (err == ESP_OK) {
             ledActive[i] = true;
+#ifndef RAVLIGHT_ORION_COMPACT_DMX_POOL
             uint8_t n = led_universe_count(&cfg);
             for (uint8_t u = 0; u < n; u++) registerDmxUniverse(cfg.universe_start + u);
+#endif
             ESP_LOGI(TAG, "LED ch%d gpio%d n=%d proto=%d univ=%d ch=%d", i,
                      HW_LED_OUTPUT_PINS[i], cfg.pixel_count, cfg.protocol,
                      cfg.universe_start, cfg.dmx_start);
@@ -654,6 +1026,12 @@ void initFixture() {
                                    HW_MOTOR_R_SENSE, HW_MOTOR_UART_BAUD);
     g_driver = g_tmc;
 
+#ifdef HW_MOTOR_RETAIN_ENABLE
+    // Stage the saved currents for cold startup. A retained driver keeps its
+    // existing current until the operator changes it or starts homing.
+    g_driver->setRunCurrent(orionConfig.runCurrentMa);
+    g_driver->setHoldCurrent(orionConfig.holdCurrentMa);
+#endif
     if (!g_driver->begin()) {
         ESP_LOGE(TAG, "driver begin() failed — check TMC2209 UART wiring");
         delete g_tmc;
@@ -662,8 +1040,10 @@ void initFixture() {
     }
 
     // Apply config to driver — currents from NVS config (factory defaults if never saved)
+#ifndef HW_MOTOR_RETAIN_ENABLE
     g_driver->setRunCurrent(orionConfig.runCurrentMa);
     g_driver->setHoldCurrent(orionConfig.holdCurrentMa);
+#endif
     // Manual mode zeroes StallGuard so the driver never trips on load bumps.
     // Every downstream stall consumer (homing, sweep, operational) already
     // no-ops when SG=0, so this single line is the anchor for the mode.
@@ -695,7 +1075,18 @@ void initFixture() {
     // Arm auto-home-at-boot timer if enabled. The motor task picks this up
     // and calls setHomePosition() once the delay has elapsed, provided
     // _homed is still false (e.g. no /sethome was issued in the meantime).
-    if (orionConfig.homeAtBoot) {
+    bool home_at_boot = orionConfig.homeAtBoot;
+#ifdef RAVLIGHT_ORION_GRAVITY_RECOVERY
+    if (home_at_boot && orionConfig.dropAndRehome) {
+        requestGravityRecovery();
+        home_at_boot = false;
+    }
+#endif
+#ifdef HW_MOTOR_RETAIN_ENABLE
+    // A retained load can be above its home position when the ESP restarts.
+    home_at_boot = home_at_boot && !g_tmc->retainedEnableAtBoot();
+#endif
+    if (home_at_boot) {
         g_home_at_boot_at_ms = millis() + ORION_HOME_AT_BOOT_DELAY_MS;
         ESP_LOGI(TAG, "auto-home at boot armed (fixed delay %u ms)",
                  (unsigned)ORION_HOME_AT_BOOT_DELAY_MS);
@@ -727,7 +1118,11 @@ static void applyEnable(uint8_t enable_byte) {
     // DMX with a quick Enable cycle (0→1) on the console instead of
     // clicking Release to DMX in the web UI.
     else if (!g_dmx_was_enabled && dmx_enabled) {
-        if (orionManualOverride()) {
+        if (orionManualOverride()
+#ifdef RAVLIGHT_ORION_GRAVITY_RECOVERY
+            && !g_release_requires_dmx_handoff.load()
+#endif
+        ) {
             orionReleaseToDmx();
             ESP_LOGI(TAG, "DMX enable=1 — manual override released by console cycle");
         } else {
@@ -860,20 +1255,22 @@ static void renderLedOutputs() {
     for (int i = 0; i < HW_LED_OUTPUT_COUNT; i++) {
         if (!ledActive[i]) continue;
         const led_output_cfg_t& cfg = orionConfig.ledOutputs[i];
-        uint8_t ch_pp = led_ch_per_pixel(cfg.protocol);
+        auto& strip = ledStrips[i];
+        const uint16_t pixels = strip.n_pixels;
+        const uint8_t ch_pp = strip.channels;
 
         // ── Highlight wipe (identification): a white band sweeps the strip ───────
         if (ledHlStart[i]) {
             uint32_t el = millis() - ledHlStart[i];
             if (el < ORION_LED_HL_MS) {
-                uint16_t n = cfg.pixel_count;
+                uint16_t n = pixels;
                 uint16_t head = (uint16_t)((uint32_t)el * n / ORION_LED_HL_MS);
                 uint16_t band = n / 12; if (band < 1) band = 1;
                 uint8_t on[4]  = {255, 255, 255, 255};
                 uint8_t off[4] = {0, 0, 0, 0};
                 for (uint16_t px = 0; px < n; px++) {
                     bool lit = (px <= head) && (px + band >= head);
-                    led_output_write_raw(&ledStrips[i], px, lit ? on : off);
+                    led_output_write_raw(&strip, px, lit ? on : off);
                 }
                 continue;   // skip DMX render for this output this frame
             }
@@ -883,26 +1280,40 @@ static void renderLedOutputs() {
         const uint8_t* cached_ubuf = nullptr;
         uint16_t       cached_univ = 0xFFFF;
 
-        for (uint16_t px = 0; px < cfg.pixel_count; px++) {
-            uint32_t slot = px / cfg.grouping;
+        // A count or protocol change needs a reboot. Keep rendering within
+        // the size and wire format of the strip initialized at boot.
+        if (cfg.pixel_count != pixels || led_ch_per_pixel(cfg.protocol) != ch_pp)
+            continue;
+        const uint8_t grouping = cfg.grouping;
+        if (grouping == 0) continue;
+        const bool invert = cfg.invert;
+        const uint8_t brightness = cfg.brightness;
+        const uint32_t address = static_cast<uint32_t>(cfg.dmx_start) - 1;
+        const uint16_t universe = cfg.universe_start;
+
+        // All pixels in a group share one DMX lookup and color conversion.
+        for (uint32_t first = 0, slot = 0; first < pixels; first += grouping, ++slot) {
             uint8_t  logical[4] = {0, 0, 0, 0};
             bool     skip = false;
             for (uint8_t c = 0; c < ch_pp; c++) {
-                uint32_t ch_flat   = (uint32_t)(cfg.dmx_start - 1) + slot * ch_pp + c;
-                uint16_t ch_univ   = cfg.universe_start + (uint16_t)(ch_flat / 512);
+                uint32_t ch_flat   = address + slot * ch_pp + c;
+                uint16_t ch_univ   = universe + (uint16_t)(ch_flat / 512);
                 uint16_t ch_offset = (uint16_t)(ch_flat % 512);
                 if (ch_univ != cached_univ) {
                     cached_ubuf = getUniverseData(ch_univ);
                     cached_univ = ch_univ;
                 }
                 if (!cached_ubuf) { skip = true; break; }
-                logical[c] = (uint16_t)cached_ubuf[ch_offset + 1] * cfg.brightness / 255;
+                logical[c] = (uint16_t)cached_ubuf[ch_offset + 1] * brightness / 255;
             }
             if (skip) continue;
             uint8_t wire[4];
             for (uint8_t c = 0; c < ch_pp; c++) wire[c] = logical[cfg.color_order[c] & 3];
-            uint16_t out_idx = cfg.invert ? (cfg.pixel_count - 1 - px) : px;
-            led_output_write_raw(&ledStrips[i], out_idx, wire);
+            const uint32_t end = min(first + grouping, static_cast<uint32_t>(pixels));
+            for (uint32_t px = first; px < end; ++px) {
+                const uint16_t out_idx = invert ? pixels - 1 - px : px;
+                led_output_write_raw(&strip, out_idx, wire);
+            }
         }
     }
     for (int i = 0; i < HW_LED_OUTPUT_COUNT; i++)
@@ -920,7 +1331,36 @@ void orionHighlightLed(int idx) {
 }
 #endif
 
+#ifdef RAVLIGHT_ORION_GRAVITY_RECOVERY
+static void serviceWebPosition() {
+    portENTER_CRITICAL(&g_web_position_lock);
+    const bool pending = g_web_position_pending;
+    const int32_t position = g_web_position;
+    g_web_position_pending = false;
+    portEXIT_CRITICAL(&g_web_position_lock);
+    if (!pending || !g_driver || orionPassiveBrakeTestBusy(true)) return;
+
+    const auto recovery = g_recovery.load();
+    if (recovery == GravityRecovery::WAIT_FRAME) {
+        const auto motor = g_driver->getStatus();
+        if (!motor.homed || motor.state != MotorState::IDLE || motor.fault_flags) return;
+        auto expected = GravityRecovery::WAIT_FRAME;
+        if (!g_recovery.compare_exchange_strong(expected, GravityRecovery::IDLE)) return;
+        g_web_position_took_recovery_control = true;
+        g_dmx_last_target = INT32_MIN;
+    } else if (recovery != GravityRecovery::IDLE) {
+        return;
+    }
+
+    orionEnterManualOverride();
+    g_driver->moveTo(position);
+}
+#endif
+
 void handleDMX() {
+#ifdef RAVLIGHT_ORION_GRAVITY_RECOVERY
+    serviceWebPosition();
+#endif
     if (!handleDMXenable) return;
 
 #ifdef ORION_HAS_LED
@@ -928,12 +1368,28 @@ void handleDMX() {
 #endif
 
     if (!g_driver) return;   // motor logic below requires the driver
+#ifdef HW_MOTOR_PASSIVE_BRAKE_TEST
+    if (brakeTestBusy(g_brake_test.load())) return;
+#endif
+#ifdef RAVLIGHT_ORION_GRAVITY_RECOVERY
+    if (g_driver_release.load() != DriverRelease::NORMAL) return;
+    const auto recovery = g_recovery.load();
+    if (recovery != GravityRecovery::IDLE && recovery != GravityRecovery::WAIT_FRAME &&
+        recovery != GravityRecovery::RESUMING) return;
+#endif
 
     // Per-universe freshness check FIRST, so a re-arming console (new frame
     // after a watchdog expiry) immediately resets the latched action flag
     // and re-kicks the timer — otherwise the early-return in the next block
     // would freeze us in the post-action state forever.
     uint32_t last_frame = getUniverseLastSeen(dmxConfig.startUniverse);
+#ifdef RAVLIGHT_ORION_GRAVITY_RECOVERY
+    if (recovery == GravityRecovery::WAIT_FRAME || g_web_position_took_recovery_control) {
+        // A frame buffered before home cannot take the motor back from the fader.
+        if (!recoveryFrameCanResume(last_frame, g_recovery_frame_cutoff.load(), millis())) return;
+        g_web_position_took_recovery_control = false;
+    }
+#endif
     static uint32_t prev_seen = 0;
     bool fresh_frame = (last_frame != 0) && (last_frame != prev_seen);
     prev_seen = last_frame;
@@ -1002,7 +1458,17 @@ void handleDMX() {
 
     // Function byte: edge-triggered for homing/clearfault; 5 s hold + Enable=0
     // gate for SET_DOWN_LIMIT / SET_UP_LIMIT — must run regardless of enable state
+#ifdef RAVLIGHT_ORION_GRAVITY_RECOVERY
+    if (recovery == GravityRecovery::IDLE) {
+        applyFunction(function_b, enable_b);
+    } else {
+        // Resume position only. Do not replay an armed function command.
+        g_function_holding = decodeFunction(function_b);
+        g_function_fired = true;
+    }
+#else
     applyFunction(function_b, enable_b);
+#endif
 
     if (enable_b == 0) return;
 
@@ -1029,6 +1495,11 @@ void handleDMX() {
     if (ms.state == MotorState::HOMING || ms.state == MotorState::JOGGING ||
         ms.state == MotorState::FAULT  || ms.state == MotorState::DRIVER_OFF) return;
 
+    if (g_dmx_handoff_pending.exchange(false)) {
+        g_dmx_last_target = INT32_MIN;
+        g_dmx_last_speed_b = g_dmx_last_accel_b = -1;
+    }
+
     // Speed override (0 = use configured max). FastAccelStepper recomputes
     // the ramp generator's queue on every setSpeedInHz() call, even mid-move
     // — re-issuing it every DMX frame (~40 fps) perturbs the step pulse train
@@ -1047,8 +1518,10 @@ void handleDMX() {
 
     // Acceleration override (STANDARD only). 0 = configured max. Same
     // re-issue-perturbs-the-ramp reasoning as speed above.
-    if (p == OrionPersonality::STANDARD && accel_b > 0 && accel_b != g_dmx_last_accel_b) {
-        g_driver->setAccel((float)orionConfig.maxAccel * accel_b / 255.0f);
+    if (accel_b != g_dmx_last_accel_b) {
+        const float accel = p == OrionPersonality::STANDARD && accel_b > 0
+            ? (float)orionConfig.maxAccel * accel_b / 255.0f : (float)orionConfig.maxAccel;
+        g_driver->setAccel(accel);
         g_dmx_last_accel_b = accel_b;
     }
 
@@ -1075,6 +1548,23 @@ void handleDMX() {
     // re-issue above, already fixed by only calling setSpeed()/setAccel()
     // on an actual byte change — moveTo() itself tracks the real target
     // every frame here, however small the per-frame delta.
+#ifdef RAVLIGHT_ORION_GRAVITY_RECOVERY
+    if (recovery == GravityRecovery::WAIT_FRAME) {
+        if (!validGravityTravel()) return;
+        g_recovery_resume_target.store(target);
+        auto expected = GravityRecovery::WAIT_FRAME;
+        if (!g_recovery.compare_exchange_strong(expected, GravityRecovery::RESUMING)) return;
+        g_dmx_last_target = INT32_MIN;
+        g_driver->setSpeed(speed_b ? (float)orionConfig.maxSpeed * speed_b / 255.0f :
+                                    (float)orionConfig.maxSpeed);
+        g_driver->setAccel(accel_b ? (float)orionConfig.maxAccel * accel_b / 255.0f :
+                                    (float)orionConfig.maxAccel);
+    }
+    const auto currentRecovery = g_recovery.load();
+    if (currentRecovery != GravityRecovery::IDLE && currentRecovery != GravityRecovery::RESUMING)
+        return;
+    if (currentRecovery == GravityRecovery::RESUMING) g_recovery_resume_target.store(target);
+#endif
     if (g_dmx_last_target == INT32_MIN || target != g_dmx_last_target) {
         g_driver->moveTo(target);
         g_dmx_last_target = target;
@@ -1103,6 +1593,9 @@ void fixtureHighlight() {
     // there's always room. Enters manual override for the duration so a live
     // DMX stream can't overwrite the wiggle with its own position commands.
     if (!g_driver) return;
+#ifdef HW_MOTOR_PASSIVE_BRAKE_TEST
+    if (orionPassiveBrakeTestBusy()) return;
+#endif
     MotorStatus s = g_driver->getStatus();
     if (s.state == MotorState::FAULT) return;
 
@@ -1122,9 +1615,15 @@ void fixtureHighlight() {
     g_driver->setSpeed((float)orionConfig.maxSpeed);
     g_driver->moveBy(signed_delta);
     vTaskDelay(pdMS_TO_TICKS(800));
+#ifdef HW_MOTOR_PASSIVE_BRAKE_TEST
+    if (orionPassiveBrakeTestBusy()) return;
+#endif
     g_driver->moveTo(home_pos);
     vTaskDelay(pdMS_TO_TICKS(800));
 
+#ifdef HW_MOTOR_PASSIVE_BRAKE_TEST
+    if (orionPassiveBrakeTestBusy() || (s.homed && !g_driver->getStatus().homed)) return;
+#endif
     g_manual_override = was_override;    // restore (don't trap user in override)
 }
 
@@ -1174,6 +1673,10 @@ void    orionReleaseToDmx() {
     if (g_driver) g_driver->stop();
     orionSetJogIgnoreLimits(false);
     orionSetJogIgnoreStall (false);
+#ifdef RAVLIGHT_ORION_GRAVITY_RECOVERY
+    g_release_requires_dmx_handoff.store(false);
+#endif
+    g_dmx_handoff_pending.store(true);
     g_manual_override = false;
     ESP_LOGI(TAG, "manual override released — DMX motion resumes");
 }
@@ -1184,14 +1687,17 @@ void    orionReleaseToDmx() {
 // avoid UART races with the periodic register reads in update().
 bool orionClearFaultAndMaybeHome() {
     if (!g_driver) return false;
-    g_motor_cmd |= MOTOR_CMD_CLEAR_FAULT;
+#ifdef RAVLIGHT_ORION_GRAVITY_RECOVERY
+    if (g_recovery.load() != GravityRecovery::IDLE) return false;
+#endif
+    g_motor_cmd.fetch_or(MOTOR_CMD_CLEAR_FAULT);
     return true;
 }
 
 void orionApplyMotorCurrents() {
     // Post a deferred command to the motor task — UART writes to the TMC2209
     // must not race with the motor task's periodic register reads on core 1.
-    g_motor_cmd |= MOTOR_CMD_APPLY_CURRENTS;
+    g_motor_cmd.fetch_or(MOTOR_CMD_APPLY_CURRENTS);
 }
 
 // Re-push the homing config into the TMC2209 backend after the UI changes

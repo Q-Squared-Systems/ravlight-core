@@ -6,6 +6,7 @@
 #include "discovery_udp.h"
 #include "discovery_espnow.h"
 #include <esp_now.h>
+#include <esp_idf_version.h>
 #include <WiFi.h>
 #include <Arduino.h>
 #include "config.h"
@@ -45,7 +46,7 @@ static void sendESPNowDiscoveryResponse(const uint8_t* replyTo) {
     DynamicJsonDocument doc(DISC_ESPNOW_JSON_DOC_SIZE);
     doc["id"]     = setConfig.ID_fixture;
     doc["mode"]   = getConnectionMode();
-    doc["ip"]     = netConfig.currentip;
+    doc["ip"]     = networkAddress();
     doc["mac"]    = getSerialNumber();
     doc["mdns"]   = "rav" + setConfig.ID_fixture + ".local";
     doc["fw"]     = FW_VERSION;
@@ -75,9 +76,6 @@ static void handleDiscoveryResponse(const DynamicJsonDocument& doc, const uint8_
     String mac = doc["mac"] | "";
     if (mac.isEmpty()) return;
     if (mac == getSerialNumber()) return;  // skip self
-    for (const auto& d : ScannedDevices) {
-        if (d.mac == mac) return;   // duplicate (may have already arrived via UDP)
-    }
     DeviceInfo info;
     info.id       = doc["id"]      | "n/a";
     info.mac      = mac;
@@ -93,7 +91,7 @@ static void handleDiscoveryResponse(const DynamicJsonDocument& doc, const uint8_
     snprintf(hwMacStr, sizeof(hwMacStr), "%02X:%02X:%02X:%02X:%02X:%02X",
              hwMac[0], hwMac[1], hwMac[2], hwMac[3], hwMac[4], hwMac[5]);
     info.hwMac = hwMacStr;
-    ScannedDevices.push_back(info);
+    if (!addDiscoveredDevice(info)) return;
     Serial.printf("[ESP-NOW] Device found: %s @ %s (HW MAC: %s)\n",
                   info.id.c_str(), info.ip.c_str(), info.hwMac.c_str());
 }
@@ -153,7 +151,13 @@ bool sendESPNowCommand(const String& hwMacStr, const String& command,
 }
 #endif // RAVLIGHT_MODULE_DISCOVERY
 
+#if ESP_IDF_VERSION_MAJOR >= 5
+static void onESPNowRecv(const esp_now_recv_info_t* packet, const uint8_t* data, int len) {
+    if (!packet || !packet->src_addr) return;
+    const uint8_t* mac = packet->src_addr;
+#else
 static void onESPNowRecv(const uint8_t *mac, const uint8_t *data, int len) {
+#endif
     DynamicJsonDocument doc(DISC_ESPNOW_JSON_DOC_SIZE);
     if (deserializeJson(doc, data, len)) {
         Serial.println("[ESP-NOW] JSON parse failed");
@@ -202,7 +206,7 @@ static void onESPNowRecv(const uint8_t *mac, const uint8_t *data, int len) {
 }
 
 void initESPNow() {
-    if (s_espnowReady) return;
+    if (!wifiRadioAllowed() || s_espnowReady) return;
 
     // ESP-NOW requires an active WiFi radio. On ETH-primary boards WiFi may
     // never have been started — put it in WIFI_STA (radio on, no AP association).
@@ -288,9 +292,6 @@ void onESPNowRecv(const uint8_t *macAddr, const uint8_t *incomingData, int len) 
   Serial.printf("  Uptime: %lu min\n", doc["uptime"] | 0);
 
   String mac = doc["mac"] | "";
-  for (const auto& d : ScannedDevices) {
-    if (d.mac == mac) return;
-  }
 
   DeviceInfo info;
   info.id      = doc["id"]      | "n/a";
@@ -301,7 +302,7 @@ void onESPNowRecv(const uint8_t *macAddr, const uint8_t *incomingData, int len) 
   info.fw      = doc["fw"]      | "n/a";
   info.temp    = doc["temp"]    | 0.0;
   info.uptime  = doc["uptime"]  | 0;
-  ScannedDevices.push_back(info);
+  if (!addDiscoveredDevice(info)) return;
   Serial.println("[ESP-NOW] Device added to list");
 }
 
@@ -321,6 +322,7 @@ static void ensureEspNowChannel() {
 }
 
 void startESPNowDiscoveryAuto() {
+  if (!wifiRadioAllowed()) return;
   const char* mode = getConnectionMode();
   if (strcmp(mode, "WiFi") == 0) {
     Serial.println("[ESPNOW] WiFi STA active: temporary swap for discovery");
@@ -338,6 +340,7 @@ void startESPNowDiscoveryAuto() {
 }
 
 void initESPNow() {
+  if (!wifiRadioAllowed()) return;
   if (esp_now_init() != ESP_OK) {
     Serial.println("[ESPNOW] Init failed");
     return;
@@ -363,6 +366,7 @@ bool isESPNowReady() {
 }
 
 bool sendESPNowCommandAuto(const uint8_t* targetMac, const String& commandType, const String& ssid, const String& password) {
+  if (!wifiRadioAllowed()) return false;
   const char* mode = getConnectionMode();
 
   auto doSend = [&]() -> bool {

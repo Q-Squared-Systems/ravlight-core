@@ -4,6 +4,12 @@
 #include <TMCStepper.h>
 #include <FastAccelStepper.h>
 #include <esp_timer.h>
+#ifdef RAVLIGHT_TMC_RECOVERY_DIAGNOSTICS
+#include <freertos/FreeRTOS.h>
+#endif
+#ifdef RAVLIGHT_TMC_STEALTHCHOP_TRIAL
+#include <atomic>
+#endif
 
 // Homing configuration — passed via setHomingConfig() before calling startHoming().
 struct HomingConfig {
@@ -38,6 +44,9 @@ public:
     // Lifecycle
     bool begin() override;
     void end()   override;
+#ifdef HW_MOTOR_RETAIN_ENABLE
+    bool retainedEnableAtBoot() const { return _retained_enable_at_boot; }
+#endif
 
     // Motion
     void moveTo(int32_t position)       override;
@@ -61,10 +70,57 @@ public:
     void startHoming()     override;
     void setHomePosition() override;
     void setHomingConfig(const HomingConfig& cfg);
+#ifdef RAVLIGHT_TMC_STEALTHCHOP_TRIAL
+    const char* chopperModeAtIdle() const;
+#endif
+#ifdef RAVLIGHT_TMC_COOLSTEP_TRIAL
+    bool coolStepConfigured() const { return _coolStepConfigured.load(std::memory_order_relaxed); }
+#endif
+
+#ifdef RAVLIGHT_TMC_RECOVERY_DIAGNOSTICS
+    struct RegisterRead {
+        uint32_t value = 0;
+        bool valid = false;
+    };
+
+    struct RegisterSnapshot {
+        uint32_t uptimeMs = 0;
+        RegisterRead gconf, pwmconf, ioin, drvStatus, tstep;
+    };
+
+    struct ProfileTrace {
+        const char* result = "not_attempted";
+        uint8_t attempts = 0;
+        uint8_t expectedWrites = 0;
+        bool targetKnown = false;
+        uint32_t targetGconf = 0;
+        uint32_t expectedEffectiveGconf = 0;
+        uint32_t targetPwmconf = 0;
+        uint32_t targetCurrents = 0;
+        RegisterRead ifcntBefore, ifcntAfter;
+        RegisterSnapshot readback;
+    };
+
+    struct ProfileDiagnostics {
+        ProfileTrace bootProfile;
+        ProfileTrace recoveryRestore;
+    };
+
+    ProfileDiagnostics profileDiagnostics();
+#endif
 
     // Current control
     void setRunCurrent(uint16_t ma)  override;
     void setHoldCurrent(uint16_t ma) override;
+#ifdef HW_MOTOR_PASSIVE_BRAKE_TEST
+    enum class BrakeProgress : uint8_t { RUNNING, COMPLETE, FAILED };
+    bool beginPassiveBrakeTest(bool recovery = false);
+    BrakeProgress updatePassiveBrakeTest();
+#ifdef RAVLIGHT_ORION_GRAVITY_RECOVERY
+    bool verifyRecoveryDriver();
+#endif
+    bool endPassiveBrakeTest();
+#endif
 
     // StallGuard
     void     setStallGuardThreshold(uint8_t threshold) override;
@@ -100,6 +156,14 @@ private:
     uint16_t   _hold_ma     = 300;
     uint16_t   _sg_result   = 0;
     uint8_t    _driver_temp = 0;
+#ifdef HW_MOTOR_PASSIVE_BRAKE_TEST
+    uint32_t _brake_test_start_ms = 0;
+    bool _brake_for_recovery = false;
+    uint32_t _brake_saved_gconf = 0; // Effective readback, including the SPREAD pin.
+    bool _brake_spread_pin_high = false;
+    uint32_t _brake_saved_pwmconf = 0;
+    uint32_t _brake_saved_currents = 0;
+#endif
     uint32_t   _last_reg_ms     = 0;
     uint32_t   _homing_start_ms = 0;   // millis() when the current homing move began
     uint32_t   _last_motion_ms  = 0;   // millis() of the last tick where motor was running
@@ -151,7 +215,8 @@ public:
     };
     static constexpr uint16_t SGLOG_N = 256;
     // Copy newest-first into caller's buffer; returns entries written.
-    uint16_t sgLogSnapshot(SgLogEntry* out, uint16_t max_entries) const;
+    bool sgLogSnapshot(SgLogEntry* out, uint16_t capacity, uint64_t before,
+                       uint16_t& count, uint64_t& nextBefore) const;
 
 private:
     bool    _jog_ignore_limits   = false;
@@ -170,6 +235,9 @@ private:
     SgLogEntry _sglog[SGLOG_N] = {};
     uint16_t   _sglog_head = 0;   // next write slot
     uint16_t   _sglog_used = 0;   // entries filled (caps at SGLOG_N)
+    mutable portMUX_TYPE _sglog_mux = portMUX_INITIALIZER_UNLOCKED;
+    uint32_t _sglog_boot = 0;
+    uint32_t _sglog_sequence = 0;
 
     // Post-stop grace timestamp. StallGuard4's SG_RESULT is speed-sensitive
     // — during a deceleration ramp the reading drops naturally as speed
@@ -201,7 +269,34 @@ private:
 
     static void IRAM_ATTR _diagIsrCb(void* arg);
     void _readRegisters();
+    void _stopOnOperationalDiag(int32_t speed_mhz);
     void _updateHoming();
+    void _configureTmc();
+    void _setFaultFlags(uint8_t flags);
+#ifdef RAVLIGHT_ORION_MOTOR_EVENT_LOG
+    bool _tmcResetSeen = false;
+    uint8_t _thermalLevel = 0;
+    void _observeDriverStatus(uint8_t gstat, bool valid, bool atBoot = false);
+#endif
+#ifdef RAVLIGHT_TMC_STEALTHCHOP_TRIAL
+    enum class ChopperMode : uint8_t { UNKNOWN, SPREAD_CYCLE, STEALTH_CHOP };
+    std::atomic<ChopperMode> _idleChopperMode{ChopperMode::UNKNOWN};
+    void _configureStealthChopTrial();
+#endif
+#ifdef RAVLIGHT_TMC_COOLSTEP_TRIAL
+    std::atomic<bool> _coolStepConfigured{false};
+#endif
+#ifdef RAVLIGHT_TMC_RECOVERY_DIAGNOSTICS
+    portMUX_TYPE _profileMux = portMUX_INITIALIZER_UNLOCKED;
+    ProfileDiagnostics _profileDiagnostics;
+    RegisterSnapshot _captureProfileRegisters();
+    void _recordProfileTrace(bool recovery, const ProfileTrace& trace);
+#endif
+    void _setDriverEnabled(bool enabled);
+
+#ifdef HW_MOTOR_RETAIN_ENABLE
+    bool _retained_enable_at_boot = false;
+#endif
 
     // Near-instant stop via accel-boost + stopMove — used by hardStop,
     // triggerStall and the DIAG stall paths in update(). Avoids the

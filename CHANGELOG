@@ -5,6 +5,24 @@ Versioning: [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ---
 
+## [Unreleased]
+
+---
+
+## [2.24.1] — Orion LED Lifter
+
+### Fixed
+- **Orion on LED Lifter v5 — the network clock came from the wrong place** — the board takes its 50 MHz Ethernet clock from an oscillator of its own, but the firmware was set up to generate one instead. The link worked anyway, in the way a clock that is nearly right does: fine for long stretches, then a burst of lost packets. Thanks to [@cutmoney](https://github.com/cutmoney), who read the schematic and tested the fix on hardware
+- Corrects the v5 LED connector order and leaves PSRAM disabled. Uses StealthChop with fixed run/hold current for v5 StallGuard4.
+- Preserves the Art-Net listener and DMX buffers on IP reacquisition. Retries failed binds and moves discovery and control off the shared Art-Net receive task.
+- Restores the current console position, speed, and acceleration after manual control.
+
+### Added
+- Consolidates the v6 PlatformIO 8 port, Ethernet-only mode, gravity recovery, StealthChop/CoolStep, and the manual driver release into the standard v6 build.
+- Retains bounded reset, Ethernet transition, motor fault, and thermal event logs. Replaces periodic runtime snapshots with Ethernet transition records and counters.
+
+---
+
 ## [2.24.0] — 2026-09-02
 
 ### Fixed

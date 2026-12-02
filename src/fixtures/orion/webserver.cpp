@@ -1,15 +1,133 @@
 #ifdef RAVLIGHT_FIXTURE_ORION
 #include "fixture_webserver.h"
 #include "fixtures/orion/fixture.h"
+#include "fixtures/orion/motor_event_log.h"
+#include "core/ethernet_boot_trace.h"
+#include <esp_timer.h>
+#include <errno.h>
 #include "core/motor/IMotorDriver.h"
 #include "core/motor/backends/Tmc2209LocalDriver.h"
 #include "config.h"
 #include "dmx_manager.h"
 #include <ESPAsyncWebServer.h>
+#include <WebResponseImpl.h>
 #include <ArduinoJson.h>
 #include <esp_log.h>
+#include <memory>
+#include <new>
 
 static const char* TAG = "ORION_WEB";
+
+class SgLogResponse final : public AsyncAbstractResponse {
+public:
+    using Entry = Tmc2209LocalDriver::SgLogEntry;
+
+    SgLogResponse(std::unique_ptr<Entry[]> entries, uint16_t count)
+        : _entries(std::move(entries)), _count(count) {
+        _code = 200;
+        _contentType = "application/json";
+        _contentLength = 2;
+        for (uint16_t i = 0; i < _count; ++i)
+            _contentLength += formatRow(nullptr, 0, i);
+    }
+
+    bool _sourceValid() const override { return true; }
+
+    size_t _fillBuffer(uint8_t* out, size_t capacity) override {
+        size_t written = 0;
+        while (written < capacity) {
+            if (_offset == _length) {
+                if (_closed) break;
+                _offset = 0;
+                if (!_opened) {
+                    _row[0] = '[';
+                    _length = 1;
+                    _opened = true;
+                } else if (_next < _count) {
+                    _length = formatRow(_row, sizeof(_row), _next++);
+                } else {
+                    _row[0] = ']';
+                    _length = 1;
+                    _closed = true;
+                }
+            }
+            const size_t bytes = min(_length - _offset, capacity - written);
+            memcpy(out + written, _row + _offset, bytes);
+            written += bytes;
+            _offset += bytes;
+        }
+        return written;
+    }
+
+private:
+    size_t formatRow(char* out, size_t size, uint16_t i) const {
+        const Entry& e = _entries[i];
+        return snprintf(out, size,
+            "%s{\"t\":%lu,\"sg\":%u,\"spd\":%ld,\"st\":%u,\"dg\":%u,\"gr\":%u,\"ig\":%u}",
+            i ? "," : "", static_cast<unsigned long>(e.t), static_cast<unsigned>(e.sg),
+            static_cast<long>(e.spd10) * 10, static_cast<unsigned>(e.state),
+            (e.flags >> 0) & 1u, (e.flags >> 1) & 1u, (e.flags >> 2) & 1u);
+    }
+
+    std::unique_ptr<Entry[]> _entries;
+    const uint16_t _count;
+    uint16_t _next = 0;
+    char _row[104]{};
+    size_t _offset = 0;
+    size_t _length = 0;
+    bool _opened = false;
+    bool _closed = false;
+};
+
+static bool parseSgLogParam(AsyncWebServerRequest* req, const char* key, uint64_t& result) {
+    if (!req->hasParam(key)) return true;
+    const String& value = req->getParam(key)->value();
+    char* end = nullptr;
+    errno = 0;
+    result = strtoull(value.c_str(), &end, 10);
+    return result && value[0] >= '0' && value[0] <= '9' && !*end && errno != ERANGE;
+}
+
+#ifdef ORION_HAS_LED
+static long orionFormLedInt(AsyncWebServerRequest* request, const char* base, uint8_t index, long fallback) {
+    const String key = String(base) + index;
+    return request->hasParam(key, true) ? request->getParam(key, true)->value().toInt() : fallback;
+}
+
+static void readOrionFormLedPatch(AsyncWebServerRequest* request, uint8_t index, led_output_cfg_t& output) {
+    output.protocol = static_cast<led_protocol_t>(orionFormLedInt(request, "orionLedProto", index, output.protocol));
+    output.pixel_count = orionFormLedInt(request, "orionLedCount", index, output.pixel_count);
+    output.universe_start = orionFormLedInt(request, "orionLedUniv", index, output.universe_start);
+    output.dmx_start = orionFormLedInt(request, "orionLedCh", index, output.dmx_start);
+    output.grouping = orionFormLedInt(request, "orionLedGroup", index, output.grouping);
+    if (!output.grouping) output.grouping = 1;
+}
+
+#ifdef RAVLIGHT_ORION_COMPACT_DMX_POOL
+bool reserveOrionFormDmxPatch(AsyncWebServerRequest* request, uint16_t motorUniverse) {
+    led_output_cfg_t outputs[HW_LED_OUTPUT_COUNT];
+    for (uint8_t i = 0; i < HW_LED_OUTPUT_COUNT; ++i) {
+        outputs[i] = orionConfig.ledOutputs[i];
+        readOrionFormLedPatch(request, i, outputs[i]);
+    }
+    return orionReserveDmxPatch(motorUniverse, outputs, HW_LED_OUTPUT_COUNT);
+}
+#endif
+#endif
+
+static bool rejectDuringPassiveBrakeTest(AsyncWebServerRequest* request,
+                                         bool allowHomedWebPosition = false) {
+#ifdef HW_MOTOR_PASSIVE_BRAKE_TEST
+    if (orionPassiveBrakeTestBusy(allowHomedWebPosition)) {
+        request->send(409, "text/plain", "Motor controls are blocked by braking or recovery");
+        return true;
+    }
+#else
+    (void)request;
+    (void)allowHomedWebPosition;
+#endif
+    return false;
+}
 
 void handleFixtureSaveParams(AsyncWebServerRequest* request, bool& needsRestart) {
     // Motor params apply live; LED pixel-count / protocol changes need a restart
@@ -82,28 +200,17 @@ void handleFixtureSaveParams(AsyncWebServerRequest* request, bool& needsRestart)
     for (int i = 0; i < HW_LED_OUTPUT_COUNT; i++) {
         led_output_cfg_t& o = orionConfig.ledOutputs[i];
         String s = String(i);
-        auto ledInt = [&](const char* base, long def) -> long {
-            String k = String(base) + s;
-            return request->hasParam(k, true) ? request->getParam(k, true)->value().toInt() : def;
-        };
-        led_protocol_t newProto = (led_protocol_t)ledInt("orionLedProto", (int)o.protocol);
-        uint16_t       newCount = (uint16_t)ledInt("orionLedCount", o.pixel_count);
-        if (newProto != o.protocol || newCount != o.pixel_count) { needsRestart = true; changed = true; }
-        o.protocol    = newProto;
-        o.pixel_count = newCount;
-
-        uint16_t newUniv = (uint16_t)ledInt("orionLedUniv",  o.universe_start);
-        uint16_t newCh   = (uint16_t)ledInt("orionLedCh",    o.dmx_start);
-        uint8_t  newBri  = (uint8_t) ledInt("orionLedBri",   o.brightness);
-        uint8_t  newGrp  = (uint8_t) ledInt("orionLedGroup", o.grouping);
-        if (newGrp == 0) newGrp = 1;
+        const auto previous = o;
+        readOrionFormLedPatch(request, i, o);
+        if (o.protocol != previous.protocol || o.pixel_count != previous.pixel_count) {
+            needsRestart = true;
+            changed = true;
+        }
+        uint8_t  newBri  = orionFormLedInt(request, "orionLedBri", i, o.brightness);
         uint8_t  newInv  = request->hasParam("orionLedInv" + s, true) ? 1 : 0;
-        if (newUniv != o.universe_start || newCh != o.dmx_start || newBri != o.brightness ||
-            newGrp != o.grouping || newInv != o.invert) changed = true;
-        o.universe_start = newUniv;
-        o.dmx_start      = newCh;
+        if (o.universe_start != previous.universe_start || o.dmx_start != previous.dmx_start ||
+            o.grouping != previous.grouping || newBri != o.brightness || newInv != o.invert) changed = true;
         o.brightness     = newBri;
-        o.grouping       = newGrp;
         o.invert         = newInv;
 
         String ok = "orionLedOrder" + s;
@@ -137,11 +244,136 @@ static const char* stateName(MotorState s) {
     return "unknown";
 }
 
+#ifdef RAVLIGHT_TMC_RECOVERY_DIAGNOSTICS
+static void addRegisterRead(JsonObject object, const char* name,
+                            Tmc2209LocalDriver::RegisterRead sample) {
+    if (sample.valid) object[name] = sample.value;
+    else object[name] = nullptr;
+}
+
+static const char* checkRegister(Tmc2209LocalDriver::RegisterRead actual, uint32_t expected) {
+    if (!actual.valid) return "read_failed";
+    return actual.value == expected ? "match" : "mismatch";
+}
+
+static void addProfileTrace(JsonObject object, const Tmc2209LocalDriver::ProfileTrace& trace) {
+    object["result"] = trace.result;
+    object["attempts"] = trace.attempts;
+    if (!trace.attempts) return;
+
+    JsonObject uart = object.createNestedObject("ifcnt");
+    addRegisterRead(uart, "before", trace.ifcntBefore);
+    addRegisterRead(uart, "after", trace.ifcntAfter);
+    uart["expectedDelta"] = trace.expectedWrites;
+    if (trace.ifcntBefore.valid && trace.ifcntAfter.valid)
+        uart["actualDelta"] = static_cast<uint8_t>(trace.ifcntAfter.value - trace.ifcntBefore.value);
+
+    if (trace.targetKnown) {
+        JsonObject target = object.createNestedObject("written");
+        target["GCONF"] = trace.targetGconf;
+        target["PWMCONF"] = trace.targetPwmconf;
+        if (trace.expectedWrites == 3) target["IHOLD_IRUN"] = trace.targetCurrents;
+    }
+
+    const auto& registers = trace.readback;
+    JsonObject raw = object.createNestedObject("readback");
+    raw["uptimeMs"] = registers.uptimeMs;
+    addRegisterRead(raw, "GCONF", registers.gconf);
+    addRegisterRead(raw, "PWMCONF", registers.pwmconf);
+    addRegisterRead(raw, "IOIN", registers.ioin);
+    addRegisterRead(raw, "DRV_STATUS", registers.drvStatus);
+    addRegisterRead(raw, "TSTEP", registers.tstep);
+
+    JsonObject checks = object.createNestedObject("checks");
+    if (trace.targetKnown) {
+        checks["expectedEffectiveGCONF"] = trace.expectedEffectiveGconf;
+        checks["GCONF"] = checkRegister(registers.gconf, trace.expectedEffectiveGconf);
+        checks["PWMCONF"] = checkRegister(registers.pwmconf, trace.targetPwmconf);
+    }
+    if (registers.ioin.valid) checks["spreadPinHigh"] = (registers.ioin.value & (1u << 8)) != 0;
+    if (registers.gconf.valid) checks["spreadCycleSelected"] = (registers.gconf.value & (1u << 2)) != 0;
+    checks["activeChopper"] = !registers.drvStatus.valid ? "read_failed" :
+        (registers.drvStatus.value & (1u << 30)) ? "StealthChop" : "SpreadCycle";
+}
+#endif
+
 void registerFixtureRoutes(AsyncWebServer& server) {
+#ifdef RAVLIGHT_ORION_MOTOR_EVENT_LOG
+    server.on("/api/motor-events", HTTP_GET, [](AsyncWebServerRequest* req) {
+        uint64_t before = 0;
+        if (req->hasParam("before")) {
+            const String& value = req->getParam("before")->value();
+            char* end = nullptr;
+            errno = 0;
+            before = strtoull(value.c_str(), &end, 10);
+            if (!before || value[0] < '0' || value[0] > '9' || *end || errno == ERANGE) {
+                req->send(400, "text/plain", "before must be a positive event sequence");
+                return;
+            }
+        }
+        using namespace OrionMotorEvents;
+        Page snapshot;
+        page(before, snapshot);
+        DynamicJsonDocument doc(4096);
+        doc["bootId"] = snapshot.bootId;
+        doc["uptimeMs"] = static_cast<uint64_t>(esp_timer_get_time() / 1000ULL);
+        doc["capacity"] = Capacity;
+        doc["storageAvailable"] = snapshot.storageAvailable;
+        doc["storageWriteFailed"] = snapshot.storageWriteFailed;
+        doc["oldestSequence"] = snapshot.oldestSequence;
+        doc["newestSequence"] = snapshot.newestSequence;
+        doc["persistedThrough"] = snapshot.persistedThrough;
+        JsonArray items = doc.createNestedArray("events");
+        for (uint8_t i = 0; i < snapshot.count; ++i) {
+            const Event& event = snapshot.events[i];
+            JsonObject item = items.createNestedObject();
+            item["seq"] = event.sequence;
+            item["bootId"] = event.bootId;
+            item["uptimeMs"] = event.uptimeMs;
+            item["type"] = eventName(event.kind);
+#ifdef RAVLIGHT_ORION_ETH_BOOT_TRACE
+            if (event.kind == Kind::ETH_BOOT_TRACE) {
+                item["rawCpu0Reset"] = event.detail >> 8;
+                item["rawCpu1Reset"] = event.detail & 0xFF;
+                item["lastInstrumentedStartup"] = ethernetStartupStageName(event.previous >> 4);
+                item["lastInstrumentedEthernetEvent"] = ethernetEventStageName(event.previous & 0xF);
+                continue;
+            }
+            if (event.kind == Kind::ETH_MILESTONE) {
+                item["milestone"] = ethernetMilestoneName(event.detail);
+                continue;
+            }
+            if (event.kind == Kind::ETH_RUNTIME_EDGES) {
+                JsonArray edges = item.createNestedArray("edges");
+                for (uint8_t bit = 0; bit <= static_cast<uint8_t>(EthernetEventStage::STOP); ++bit)
+                    if (event.detail & (1u << bit)) edges.add(ethernetEventStageName(bit));
+                continue;
+            }
+#endif
+            item["detail"] = event.detail;
+            if (event.kind >= Kind::MOTOR_FAULT) item["previous"] = event.previous;
+        }
+        if (snapshot.count && snapshot.events[snapshot.count - 1].sequence > snapshot.oldestSequence)
+            doc["nextBefore"] = snapshot.events[snapshot.count - 1].sequence;
+        if (doc.overflowed()) {
+            req->send(503, "text/plain", "Motor event response buffer unavailable");
+            return;
+        }
+        String out;
+        const size_t length = measureJson(doc);
+        if (!out.reserve(length) || serializeJson(doc, out) != length) {
+            req->send(503, "text/plain", "Motor event response buffer unavailable");
+            return;
+        }
+        auto* response = req->beginResponse(200, "application/json", out);
+        response->addHeader("Cache-Control", "no-store");
+        req->send(response);
+    });
+#endif
     // GET /motorstatus — JSON snapshot for UI polling
     server.on("/motorstatus", HTTP_GET, [](AsyncWebServerRequest* req) {
         IMotorDriver* drv = orionGetDriver();
-        StaticJsonDocument<512> doc;
+        StaticJsonDocument<768> doc;
 
         if (!drv) {
             doc["available"] = false;
@@ -167,6 +399,23 @@ void registerFixtureRoutes(AsyncWebServer& server) {
             doc["operSgthrs"] = orionConfig.operSgthrs;
             doc["homingSpeed"]= ORION_HOMING_SPEED;
             doc["manualMode"] = orionConfig.manualMode;
+#ifdef RAVLIGHT_TMC_STEALTHCHOP_TRIAL
+            if (auto* tmc = orionGetTmcDriver()) {
+                doc["chopperModeAtIdle"] = tmc->chopperModeAtIdle();
+#ifdef RAVLIGHT_TMC_COOLSTEP_TRIAL
+                doc["coolStepConfigured"] = tmc->coolStepConfigured();
+#endif
+            }
+#endif
+#ifdef HW_MOTOR_PASSIVE_BRAKE_TEST
+            doc["passiveBrakeTest"] = orionPassiveBrakeTestStatus();
+#endif
+#ifdef RAVLIGHT_ORION_GRAVITY_RECOVERY
+            doc["gravityRecovery"] = orionGravityRecoveryStatus();
+            doc["driverRelease"] = orionDriverReleaseStatus();
+            if (const char* failure = orionGravityRecoveryFailure())
+                doc["gravityRecoveryFailure"] = failure;
+#endif
         }
 
         String out;
@@ -174,8 +423,55 @@ void registerFixtureRoutes(AsyncWebServer& server) {
         req->send(200, "application/json", out);
     });
 
+#ifdef RAVLIGHT_TMC_RECOVERY_DIAGNOSTICS
+    server.on("/api/tmc-recovery", HTTP_GET, [](AsyncWebServerRequest* req) {
+        auto* tmc = orionGetTmcDriver();
+        if (!tmc) {
+            req->send(503, "text/plain", "Driver unavailable");
+            return;
+        }
+        const auto traces = tmc->profileDiagnostics();
+        StaticJsonDocument<2048> doc;
+        addProfileTrace(doc.createNestedObject("bootProfile"), traces.bootProfile);
+        addProfileTrace(doc.createNestedObject("recoveryRestore"), traces.recoveryRestore);
+        if (doc.overflowed()) {
+            req->send(503, "text/plain", "Diagnostic buffer unavailable");
+            return;
+        }
+        String out;
+        const size_t length = measureJson(doc);
+        if (!out.reserve(length) || serializeJson(doc, out) != length) {
+            req->send(503, "text/plain", "Diagnostic buffer unavailable");
+            return;
+        }
+        req->send(200, "application/json", out);
+    });
+#endif
+
+#ifdef HW_MOTOR_PASSIVE_BRAKE_TEST
+    server.on("/passive-brake-test", HTTP_POST, [](AsyncWebServerRequest* req) {
+        if (!req->hasHeader("X-Ravlight-Brake-Test")) {
+            req->send(400, "text/plain", "Use the Passive Brake Test control");
+            return;
+        }
+        if (!orionStartPassiveBrakeTest()) {
+            req->send(409, "text/plain", "Driver unavailable, DMX armed, or a brake test is already active");
+            return;
+        }
+        req->send(202, "text/plain", "Passive brake test requested");
+    });
+    server.on("/passive-brake-stop", HTTP_POST, [](AsyncWebServerRequest* req) {
+        if (!orionStopPassiveBrakeTest()) {
+            req->send(409, "text/plain", "No active brake test");
+            return;
+        }
+        req->send(202, "text/plain", "Holding current restore requested");
+    });
+#endif
+
     // POST /home — trigger sensorless homing
     server.on("/home", HTTP_POST, [](AsyncWebServerRequest* req) {
+        if (rejectDuringPassiveBrakeTest(req)) return;
         IMotorDriver* drv = orionGetDriver();
         if (!drv) { req->send(503, "text/plain", "driver unavailable"); return; }
         // Manual mode owns homing — automatic sensorless would immediately
@@ -211,24 +507,30 @@ void registerFixtureRoutes(AsyncWebServer& server) {
     server.on("/sglog", HTTP_GET, [](AsyncWebServerRequest* req) {
         Tmc2209LocalDriver* tmc = orionGetTmcDriver();
         if (!tmc) { req->send(503, "text/plain", "driver unavailable"); return; }
-        static Tmc2209LocalDriver::SgLogEntry buf[Tmc2209LocalDriver::SGLOG_N];
-        uint16_t n = tmc->sgLogSnapshot(buf, Tmc2209LocalDriver::SGLOG_N);
-        String out;
-        out.reserve(n * 48 + 16);
-        out += "[";
-        for (uint16_t i = 0; i < n; i++) {
-            if (i) out += ",";
-            out += "{\"t\":";   out += buf[i].t;
-            out += ",\"sg\":";  out += buf[i].sg;
-            out += ",\"spd\":"; out += (int32_t)buf[i].spd10 * 10;
-            out += ",\"st\":";  out += buf[i].state;
-            out += ",\"dg\":";  out += (buf[i].flags & 1) ? 1 : 0;
-            out += ",\"gr\":";  out += (buf[i].flags & 2) ? 1 : 0;
-            out += ",\"ig\":";  out += (buf[i].flags & 4) ? 1 : 0;
-            out += "}";
+        uint64_t before = 0;
+        uint64_t limit = req->hasParam("before") ? 32 : Tmc2209LocalDriver::SGLOG_N;
+        if (!parseSgLogParam(req, "before", before) || !parseSgLogParam(req, "limit", limit) ||
+            (req->hasParam("limit") && limit > 64)) {
+            req->send(400, "text/plain", "Use limit=1..64 and the X-Next-Before cursor");
+            return;
         }
-        out += "]";
-        req->send(200, "application/json", out);
+        auto entries = std::unique_ptr<SgLogResponse::Entry[]>(new (std::nothrow) SgLogResponse::Entry[limit]);
+        if (!entries) { req->send(503, "text/plain", "StallGuard snapshot unavailable"); return; }
+        uint16_t count = 0;
+        uint64_t next = 0;
+        if (!tmc->sgLogSnapshot(entries.get(), static_cast<uint16_t>(limit), before, count, next)) {
+            req->send(410, "text/plain", "StallGuard cursor expired; restart without before");
+            return;
+        }
+        auto* response = new (std::nothrow) SgLogResponse(std::move(entries), count);
+        if (!response) { req->send(503, "text/plain", "StallGuard response unavailable"); return; }
+        response->addHeader("Cache-Control", "no-store");
+        if (next) {
+            char cursor[21];
+            snprintf(cursor, sizeof(cursor), "%llu", static_cast<unsigned long long>(next));
+            response->addHeader("X-Next-Before", cursor);
+        }
+        req->send(response);
     });
 
     // GET /sglive — live StallGuard readout + motor state for the wizard's
@@ -258,6 +560,7 @@ void registerFixtureRoutes(AsyncWebServer& server) {
     // available (driver without current sensing) or when "home" is a chosen
     // operating position rather than a mechanical end stop.
     server.on("/sethome", HTTP_POST, [](AsyncWebServerRequest* req) {
+        if (rejectDuringPassiveBrakeTest(req)) return;
         IMotorDriver* drv = orionGetDriver();
         if (!drv) { req->send(503, "text/plain", "driver unavailable"); return; }
         drv->setHomePosition();
@@ -271,6 +574,7 @@ void registerFixtureRoutes(AsyncWebServer& server) {
     // and immediately re-pushes the homing config so SG threshold flips
     // to 0 (or back to operSgthrs) without waiting for a reboot.
     server.on("/manualmode", HTTP_POST, [](AsyncWebServerRequest* req) {
+        if (rejectDuringPassiveBrakeTest(req)) return;
         if (!req->hasParam("on", true)) {
             req->send(400, "text/plain", "missing 'on' param (1 or 0)");
             return;
@@ -288,6 +592,7 @@ void registerFixtureRoutes(AsyncWebServer& server) {
     // homing speed in the chosen direction (default = homing direction), stall fault
     // suppressed so the operator can load the shaft and read sg. Gated while DMX armed.
     server.on("/sgcal", HTTP_POST, [](AsyncWebServerRequest* req) {
+        if (rejectDuringPassiveBrakeTest(req)) return;
         IMotorDriver* drv = orionGetDriver();
         if (!drv) { req->send(503, "text/plain", "driver unavailable"); return; }
         if (dmxIsActive() && orionDmxLastEnable() != 0) {
@@ -306,6 +611,7 @@ void registerFixtureRoutes(AsyncWebServer& server) {
 
     // POST /sgcalstop — stop the StallGuard calibration run
     server.on("/sgcalstop", HTTP_POST, [](AsyncWebServerRequest* req) {
+        if (rejectDuringPassiveBrakeTest(req)) return;
         IMotorDriver* drv = orionGetDriver();
         if (!drv) { req->send(503, "text/plain", "driver unavailable"); return; }
         drv->stopStallGuardCal();
@@ -316,6 +622,7 @@ void registerFixtureRoutes(AsyncWebServer& server) {
     // POST /sgthreshold?value=N — save the operating StallGuard threshold computed
     // by the calibration wizard (1..255). Persists to NVS and applies live.
     server.on("/sgthreshold", HTTP_POST, [](AsyncWebServerRequest* req) {
+        if (rejectDuringPassiveBrakeTest(req)) return;
         if (!req->hasParam("value", true)) { req->send(400, "text/plain", "missing value"); return; }
         int v = req->getParam("value", true)->value().toInt();
         if (v < 1)   v = 1;
@@ -330,6 +637,7 @@ void registerFixtureRoutes(AsyncWebServer& server) {
     // base = max(3000, maxSpeed/8), step = maxSpeed/8 — covers the
     // configured maxSpeed at the top bin.
     server.on("/sgsweep", HTTP_POST, [](AsyncWebServerRequest* req) {
+        if (rejectDuringPassiveBrakeTest(req)) return;
         IMotorDriver* drv = orionGetDriver();
         if (!drv) { req->send(503, "text/plain", "driver unavailable"); return; }
         if (!req->hasParam("dir", true)) {
@@ -373,12 +681,14 @@ void registerFixtureRoutes(AsyncWebServer& server) {
 
     // POST /sgsweepstop — abort an in-progress sweep
     server.on("/sgsweepstop", HTTP_POST, [](AsyncWebServerRequest* req) {
+        if (rejectDuringPassiveBrakeTest(req)) return;
         orionAbortSgSweep();
         req->send(200, "text/plain", "aborted");
     });
 
     // POST /clearfault — recover from FAULT (and optionally trigger rehoming)
     server.on("/clearfault", HTTP_POST, [](AsyncWebServerRequest* req) {
+        if (rejectDuringPassiveBrakeTest(req)) return;
         if (!orionGetDriver()) { req->send(503, "text/plain", "driver unavailable"); return; }
         bool ok = orionClearFaultAndMaybeHome();
         ESP_LOGI(TAG, "clearfault via /clearfault: %s", ok ? "ok" : "still faulted");
@@ -387,6 +697,12 @@ void registerFixtureRoutes(AsyncWebServer& server) {
 
     // POST /estop — emergency stop
     server.on("/estop", HTTP_POST, [](AsyncWebServerRequest* req) {
+#ifdef HW_MOTOR_PASSIVE_BRAKE_TEST
+        if (orionStopPassiveBrakeTest(true)) {
+            req->send(202, "text/plain", "Brake test stop requested");
+            return;
+        }
+#endif
         IMotorDriver* drv = orionGetDriver();
         if (!drv) { req->send(503, "text/plain", "driver unavailable"); return; }
         drv->estop();
@@ -399,6 +715,7 @@ void registerFixtureRoutes(AsyncWebServer& server) {
     // a concurrent DMX frame doesn't fight the drag; operator must
     // /release-dmx (or the console cycles Enable) to hand control back.
     server.on("/moveto", HTTP_POST, [](AsyncWebServerRequest* req) {
+        if (rejectDuringPassiveBrakeTest(req, true)) return;
         IMotorDriver* drv = orionGetDriver();
         if (!drv) { req->send(503, "text/plain", "driver unavailable"); return; }
         if (!req->hasParam("pos", true)) {
@@ -406,13 +723,18 @@ void registerFixtureRoutes(AsyncWebServer& server) {
             return;
         }
         int32_t pos = req->getParam("pos", true)->value().toInt();
+#ifdef RAVLIGHT_ORION_GRAVITY_RECOVERY
+        orionQueueWebPosition(pos);
+#else
         drv->moveTo(pos);
         orionEnterManualOverride();
+#endif
         req->send(200, "text/plain", "ok");
     });
 
     // POST /highlight — visual identify jog
     server.on("/highlight", HTTP_POST, [](AsyncWebServerRequest* req) {
+        if (rejectDuringPassiveBrakeTest(req)) return;
         fixtureHighlight();
         req->send(200, "text/plain", "ok");
     });
@@ -424,6 +746,7 @@ void registerFixtureRoutes(AsyncWebServer& server) {
     // Safety gate: refused while DMX is actively armed (Enable != 0). Operator
     // must disarm the console first to avoid fighting between DMX target and jog.
     server.on("/jog", HTTP_POST, [](AsyncWebServerRequest* req) {
+        if (rejectDuringPassiveBrakeTest(req)) return;
         IMotorDriver* drv = orionGetDriver();
         if (!drv) { req->send(503, "text/plain", "driver unavailable"); return; }
         // No DMX-armed gate: jog takes manual control immediately and DMX
@@ -478,14 +801,33 @@ void registerFixtureRoutes(AsyncWebServer& server) {
     // fresh /jog call — clearing them here would still false-trip a
     // stall while the motor decays kinetically.
     server.on("/jogstop", HTTP_POST, [](AsyncWebServerRequest* req) {
+        if (rejectDuringPassiveBrakeTest(req)) return;
         IMotorDriver* drv = orionGetDriver();
         if (!drv) { req->send(503, "text/plain", "driver unavailable"); return; }
         drv->hardStop();
         req->send(200, "text/plain", "stopped");
     });
 
+#ifdef RAVLIGHT_ORION_GRAVITY_RECOVERY
+    server.on("/release-driver", HTTP_POST, [](AsyncWebServerRequest* req) {
+        if (!orionRequestDriverRelease()) {
+            req->send(409, "text/plain", "Driver release requires a stopped motor and no active homing or brake test");
+            return;
+        }
+        req->send(202, "text/plain", "Driver release requested");
+    });
+    server.on("/hold-at-home", HTTP_POST, [](AsyncWebServerRequest* req) {
+        if (!orionRequestHoldAtHome()) {
+            req->send(409, "text/plain", "Driver must be released before setting home");
+            return;
+        }
+        req->send(202, "text/plain", "Hold at home requested");
+    });
+#endif
+
     // POST /release-dmx — exit manual override; DMX position commands resume.
     server.on("/release-dmx", HTTP_POST, [](AsyncWebServerRequest* req) {
+        if (rejectDuringPassiveBrakeTest(req)) return;
         orionReleaseToDmx();
         req->send(200, "text/plain", "released");
     });
@@ -495,6 +837,7 @@ void registerFixtureRoutes(AsyncWebServer& server) {
     // Safety gate: only blocked if DMX is armed AND we're NOT in manual override
     // (the operator may have jogged here intentionally to set the limit).
     server.on("/setlimit", HTTP_POST, [](AsyncWebServerRequest* req) {
+        if (rejectDuringPassiveBrakeTest(req)) return;
         IMotorDriver* drv = orionGetDriver();
         if (!drv) { req->send(503, "text/plain", "driver unavailable"); return; }
         if (dmxIsActive() && orionDmxLastEnable() != 0 && !orionManualOverride()) {

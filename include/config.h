@@ -26,10 +26,12 @@ struct NetworkConfig {
     String wifiSSID;
     String wifiPassword;
     String ip;
-    String currentip;
     String subnet;
     String gateway;
     bool dhcp;
+#ifdef RAVLIGHT_MODULE_ETHERNET
+    bool ethernetOnly = false;
+#endif
     // ESP-NOW discovery (opt-in). UDP discovery is always on and works over
     // Ethernet without the radio; ESP-NOW needs WiFi STA up, which costs
     // ~40-50 KB of heap and can starve the Ethernet EMAC RX buffers. Off by
@@ -99,6 +101,14 @@ void buildConfigJson(DynamicJsonDocument& doc);  // serialize current state → 
 // harmless re-save from a real edit.
 uint32_t configRevision();
 uint32_t configHash();
+struct ConfigAnnouncement {
+    String id;
+    uint16_t universe;
+    bool dhcp;
+    uint32_t revision;
+    uint32_t hash;
+};
+ConfigAnnouncement configAnnouncement();
 
 #ifdef RAVLIGHT_MODULE_RESET
 void checkResetButton();

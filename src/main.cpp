@@ -35,8 +35,14 @@
   #include "effects.h"
 #endif
 #include "core/oled.h"
+#include "core/ethernet_boot_trace.h"
+#include "fixtures/orion/motor_event_log.h"
 
 void setup() {
+#ifdef RAVLIGHT_ORION_ETH_BOOT_TRACE
+    initEthernetBootTrace();
+#endif
+    TRACE_STARTUP(CONFIG);
 #ifndef RAVLIGHT_DISABLE_SERIAL
     Serial.begin(115200);
 #endif
@@ -55,6 +61,12 @@ void setup() {
 
     intiConfig();
     initRuntime();
+#ifdef RAVLIGHT_ORION_MOTOR_EVENT_LOG
+    OrionMotorEvents::begin();
+#ifdef RAVLIGHT_ORION_ETH_BOOT_TRACE
+    recordEthernetBootTrace();
+#endif
+#endif
 
     // OLED splash first, before any network bring-up: it only needs the
     // compile-time PROJECT_NAME/FW_VERSION (see core/oled.cpp), so there is
@@ -69,9 +81,12 @@ void setup() {
     nfcBootSync();
 #endif
 
+    TRACE_STARTUP(FIXTURE);
     initFixture();
 
+    TRACE_STARTUP(ETHERNET);
     initEthernet();
+    TRACE_STARTUP(DMX);
     initDmxInputs();
 
 #ifdef RAVLIGHT_MODULE_TEST_PATTERN
@@ -86,6 +101,7 @@ void setup() {
       initTemperatureSensor();
     #endif
 
+    TRACE_STARTUP(WEB_SERVER);
     initWebServer();
     otaInit();
     // UDP discovery is always on — it rides the existing lwIP stack (works over
@@ -104,6 +120,7 @@ void setup() {
     // Mark this firmware as valid so the bootloader does not roll back to the
     // previous OTA slot on the next reset (e.g. after a filesystem upload).
     esp_ota_mark_app_valid_cancel_rollback();
+    TRACE_STARTUP(RUNNING);
 }
 
 void loop() {
@@ -136,6 +153,12 @@ void loop() {
 
     checkNetwork();
     updateRuntime();
+#ifdef RAVLIGHT_ORION_ETH_BOOT_TRACE
+    serviceEthernetTrace();
+#endif
+#ifdef RAVLIGHT_ORION_MOTOR_EVENT_LOG
+    OrionMotorEvents::service();
+#endif
     tickDmxFps();
 #ifdef RAVLIGHT_MODULE_DISCOVERY
     updateCombinedDiscovery();
